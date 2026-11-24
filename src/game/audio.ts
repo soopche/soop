@@ -15,14 +15,30 @@ export const CAMPFIRE_LOOP_SOUND_URL =
   '/assets/aistudio/dragon-studio-fire-crackling-sounds-427410_cf6be12a.mp3';
 export const WALL_ACTION_SOUND_URL =
   '/assets/aistudio/dragon-studio-falling-tree-356127_f4a3367d.mp3';
+export const LOOT_PICKUP_SOUND_URL =
+  '/assets/aistudio/freesound_community-dropping-bag-95101__mp3cut.net__db43a077.mp3';
+export const FIRE_TRAP_SOUND_URL =
+  '/assets/aistudio/sdanezis-epic-cinematic-fire-burst-amp-air-sweep-transition-4-609695__mp3cut.net__8d479ec5.mp3';
+export const LASER_TRAP_SOUND_URL =
+  '/assets/aistudio/mikst656-lasergun-152375__mp3cut.net__db3ef13b.mp3';
 
-type WorldSfxKey = 'tree_chop' | 'herb_pick' | 'campfire_loop' | 'wall_action';
+type WorldSfxKey =
+  | 'tree_chop'
+  | 'herb_pick'
+  | 'campfire_loop'
+  | 'wall_action'
+  | 'loot_pickup'
+  | 'fire_trap'
+  | 'laser_trap';
 
 const WORLD_SFX_URLS: Record<WorldSfxKey, string> = {
   tree_chop: TREE_CHOP_SOUND_URL,
   herb_pick: HERB_PICK_SOUND_URL,
   campfire_loop: CAMPFIRE_LOOP_SOUND_URL,
   wall_action: WALL_ACTION_SOUND_URL,
+  loot_pickup: LOOT_PICKUP_SOUND_URL,
+  fire_trap: FIRE_TRAP_SOUND_URL,
+  laser_trap: LASER_TRAP_SOUND_URL,
 };
 
 const SPELL_SOUND_URLS: Record<SpellId, string> = {
@@ -323,7 +339,7 @@ export class ArcaneAudioEngine {
         if (this.rawSwordExpiringData && this.ctx) {
           this.decodeSwordExpiringBuffer(this.ctx);
         }
-        // Lazily fetch & decode the 4 world SFX once AudioContext is initialized
+        // Lazily fetch & decode world SFX assets once AudioContext is initialized
         (Object.keys(WORLD_SFX_URLS) as WorldSfxKey[]).forEach((key) => {
           if (this.ctx) {
             this.loadWorldSfxBuffer(key, this.ctx);
@@ -768,6 +784,119 @@ export class ArcaneAudioEngine {
     };
     osc.start(now);
     osc.stop(now + 0.105);
+  }
+
+  /**
+   * Plays the soft leather pouch sound when collecting loot from mobs or chests.
+   * Never falls back to synth oscillator beeps ("что б не было пиков").
+   */
+  public playLootPickupSound() {
+    if (this.muted) return;
+    const audio = this.ensureContext();
+    if (!audio) return;
+    const { ctx, out } = audio;
+
+    const decoded = this.decodedWorldSfxBuffers.loot_pickup;
+    if (!decoded) {
+      this.loadWorldSfxBuffer('loot_pickup', ctx);
+      return;
+    }
+
+    const now = ctx.currentTime;
+    const source = ctx.createBufferSource();
+    source.buffer = decoded.buffer;
+    source.playbackRate.setValueAtTime(0.95 + Math.random() * 0.1, now);
+
+    const gain = ctx.createGain();
+    gain.gain.setValueAtTime(0.55, now);
+
+    source.connect(gain);
+    gain.connect(out);
+    source.onended = () => {
+      try {
+        source.disconnect();
+      } catch {
+        // Ignore
+      }
+      gain.disconnect();
+    };
+    source.start(now, decoded.trimStartSec);
+  }
+
+  /**
+   * Plays the custom cinematic fire burst explosion when stepping on a fire floor trap
+   * instead of the generic player-hurt hit sound.
+   */
+  public playFireTrapSound() {
+    if (this.muted) return;
+    const audio = this.ensureContext();
+    if (!audio) return;
+    const { ctx, out } = audio;
+
+    const decoded = this.decodedWorldSfxBuffers.fire_trap;
+    if (!decoded) {
+      this.loadWorldSfxBuffer('fire_trap', ctx);
+      this.playHeavyImpact(true);
+      return;
+    }
+
+    const now = ctx.currentTime;
+    const source = ctx.createBufferSource();
+    source.buffer = decoded.buffer;
+    source.playbackRate.setValueAtTime(0.96 + Math.random() * 0.08, now);
+
+    const gain = ctx.createGain();
+    gain.gain.setValueAtTime(0.62, now);
+
+    source.connect(gain);
+    gain.connect(out);
+    source.onended = () => {
+      try {
+        source.disconnect();
+      } catch {
+        // Ignore
+      }
+      gain.disconnect();
+    };
+    source.start(now, decoded.trimStartSec);
+  }
+
+  /**
+   * Plays the custom sci-fi laser zap when hit by a laser beam trap
+   * instead of the generic player-hurt hit sound.
+   */
+  public playLaserTrapSound() {
+    if (this.muted) return;
+    const audio = this.ensureContext();
+    if (!audio) return;
+    const { ctx, out } = audio;
+
+    const decoded = this.decodedWorldSfxBuffers.laser_trap;
+    if (!decoded) {
+      this.loadWorldSfxBuffer('laser_trap', ctx);
+      this.playHeavyImpact(true);
+      return;
+    }
+
+    const now = ctx.currentTime;
+    const source = ctx.createBufferSource();
+    source.buffer = decoded.buffer;
+    source.playbackRate.setValueAtTime(0.96 + Math.random() * 0.08, now);
+
+    const gain = ctx.createGain();
+    gain.gain.setValueAtTime(0.6, now);
+
+    source.connect(gain);
+    gain.connect(out);
+    source.onended = () => {
+      try {
+        source.disconnect();
+      } catch {
+        // Ignore
+      }
+      gain.disconnect();
+    };
+    source.start(now, decoded.trimStartSec);
   }
 
   /**

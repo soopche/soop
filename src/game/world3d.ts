@@ -4650,7 +4650,7 @@ export class ArcaneWorldEngine {
 
     (chest.glowRing.material as THREE.MeshBasicMaterial).color.setHex(0x38bdf8);
     this.spawnParticles(_v1.copy(chest.position).setY(1.0), 0xfacc15, 24, 6.0);
-    audioEngine.playPickupChime();
+    audioEngine.playLootPickupSound();
 
     if (fromRemote) {
       chest.looted = true;
@@ -4684,7 +4684,7 @@ export class ArcaneWorldEngine {
     (chest.glowRing.material as THREE.MeshBasicMaterial).color.setHex(0x22c55e);
     this.spawnParticles(_v1.copy(chest.position).setY(1.0), 0xfacc15, 36, 7.5);
     this.spawnParticles(_v1.copy(chest.position).setY(1.0), 0x22c55e, 24, 6.0);
-    audioEngine.playVictoryFanfare();
+    audioEngine.playLootPickupSound();
 
     if (!fromRemote) {
       this.emitWorldEvent({
@@ -5095,7 +5095,7 @@ export class ArcaneWorldEngine {
     const hitPos = _v1.copy(fromRemote ? laser.position : this.playerPos).setY(1.0);
     this.spawnParticles(hitPos, 0x38bdf8, 36, 8.5);
     this.spawnParticles(hitPos, 0xe0f2fe, 20, 6.0);
-    audioEngine.playHeavyImpact(true);
+    audioEngine.playLaserTrapSound();
 
     if (!fromRemote) {
       this.emitWorldEvent({
@@ -5105,7 +5105,6 @@ export class ArcaneWorldEngine {
       });
       if (!this.testInvulnerable) {
         this.tookDamageThisStage = true;
-        audioEngine.playPlayerHurt();
         this.hp = Math.max(0, this.hp - laser.spec.damage);
         this.cameraTrauma = Math.min(1, this.cameraTrauma + 0.68);
       }
@@ -5240,7 +5239,7 @@ export class ArcaneWorldEngine {
     const blastOrigin = _v1.copy(trap.position).setY(0.5);
     this.spawnParticles(blastOrigin, 0xff3b00, 38, 9.0);
     this.spawnParticles(blastOrigin, 0xfacc15, 22, 6.5);
-    audioEngine.playHeavyImpact(true);
+    audioEngine.playFireTrapSound();
 
     if (!fromRemote) {
       this.emitWorldEvent({
@@ -5250,7 +5249,6 @@ export class ArcaneWorldEngine {
       });
       if (!this.testInvulnerable) {
         this.tookDamageThisStage = true;
-        audioEngine.playPlayerHurt();
         // Floor trap explosion strictly deals 30 HP damage ("отнимет 30 здоровья")
         this.hp = Math.max(0, this.hp - trap.damage);
         this.cameraTrauma = Math.min(1, this.cameraTrauma + 0.65);
@@ -11767,7 +11765,7 @@ export class ArcaneWorldEngine {
       12,
       3.2
     );
-    audioEngine.playPickupChime();
+    audioEngine.playLootPickupSound();
     const label = REAGENTS[drop.reagentId]?.name ?? drop.reagentId;
     this.callbacks.onLootCollected(drop.reagentId, drop.amount, `Подобран лут: ${label}`);
   }
@@ -17248,7 +17246,7 @@ export function computeSafeGroundDropPosition(
   originZ: number,
   dirX: number,
   dirZ: number,
-  walls: ReadonlyArray<{ minX: number; maxX: number; minZ: number; maxZ: number }>,
+  walls: Array<{ minX: number; maxX: number; minZ: number; maxZ: number }>,
   arenaRadiusLimit?: number
 ): { x: number; y: number; z: number } {
   const len = Math.hypot(dirX, dirZ);

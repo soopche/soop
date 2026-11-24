@@ -4,7 +4,10 @@ import {
   AUDIO_PREFS_STORAGE_KEY,
   ArcaneAudioEngine,
   CAMPFIRE_LOOP_SOUND_URL,
+  FIRE_TRAP_SOUND_URL,
   HERB_PICK_SOUND_URL,
+  LASER_TRAP_SOUND_URL,
+  LOOT_PICKUP_SOUND_URL,
   TREE_CHOP_SOUND_URL,
   VoiceSpellRecognizer,
   WALL_ACTION_SOUND_URL,
@@ -1011,6 +1014,231 @@ test('playEnemySpellCast and playPlayerHurt reuse decoded MP3 slices with anti-s
     assert.ok(Math.abs(gains[gains.length - 1].gain.setCalls[0][0] - 0.5) < 0.0001);
   } finally {
     performance.now = origPerfNow;
+    g.window = prevWindow;
+    g.fetch = prevFetch;
+  }
+});
+
+test('playLootPickupSound (zero-beep), playFireTrapSound, and playLaserTrapSound lazily load custom MP3s and clean up gain nodes', async () => {
+  assert.equal(
+    LOOT_PICKUP_SOUND_URL,
+    '/assets/aistudio/freesound_community-dropping-bag-95101__mp3cut.net__db43a077.mp3'
+  );
+  assert.equal(
+    FIRE_TRAP_SOUND_URL,
+    '/assets/aistudio/sdanezis-epic-cinematic-fire-burst-amp-air-sweep-transition-4-609695__mp3cut.net__8d479ec5.mp3'
+  );
+  assert.equal(
+    LASER_TRAP_SOUND_URL,
+    '/assets/aistudio/mikst656-lasergun-152375__mp3cut.net__db3ef13b.mp3'
+  );
+
+  type MockGain = {
+    gain: {
+      value: number;
+      setValueAtTime: (v: number, t: number) => void;
+      linearRampToValueAtTime: () => void;
+      setCalls: Array<[number, number]>;
+    };
+    disconnected: boolean;
+    connect: () => void;
+    disconnect: () => void;
+  };
+
+  type MockSource = {
+    buffer: { tag: string; duration: number } | null;
+    playbackRate: { value: number; setValueAtTime: (v: number) => void };
+    startCalls: Array<[number, number]>;
+    disconnected: boolean;
+    onended: (() => void) | null;
+    connect: () => void;
+    disconnect: () => void;
+    start: (when?: number, offset?: number) => void;
+    stop: () => void;
+  };
+
+  const fetchedUrls: string[] = [];
+  const sources: MockSource[] = [];
+  const gains: MockGain[] = [];
+  let oscCount = 0;
+
+  class MockAudioContext {
+    public state: 'running' | 'suspended' = 'running';
+    public currentTime = 12;
+    public destination = {};
+
+    createGain(): MockGain {
+      const setCalls: Array<[number, number]> = [];
+      const g: MockGain = {
+        gain: {
+          value: 1,
+          setCalls,
+          setValueAtTime(v: number, t: number) {
+            g.gain.value = v;
+            setCalls.push([v, t]);
+          },
+          linearRampToValueAtTime() {},
+        },
+        disconnected: false,
+        connect() {},
+        disconnect() {
+          g.disconnected = true;
+        },
+      };
+      gains.push(g);
+      return g;
+    }
+
+    createOscillator() {
+      oscCount += 1;
+      return {
+        type: 'sine',
+        frequency: {
+          setValueAtTime() {},
+          exponentialRampToValueAtTime() {},
+          linearRampToValueAtTime() {},
+        },
+        onended: null as (() => void) | null,
+        connect() {},
+        start() {},
+        stop() {},
+      };
+    }
+
+    createBufferSource(): MockSource {
+      const s: MockSource = {
+        buffer: null,
+        playbackRate: {
+          value: 1,
+          setValueAtTime(v: number) {
+            s.playbackRate.value = v;
+          },
+        },
+        startCalls: [],
+        disconnected: false,
+        onended: null,
+        connect() {},
+        disconnect() {
+          s.disconnected = true;
+        },
+        start(when = 0, offset = 0) {
+          s.startCalls.push([when, offset]);
+        },
+        stop() {},
+      };
+      sources.push(s);
+      return s;
+    }
+
+    async decodeAudioData(buf: ArrayBuffer) {
+      const tag = String.fromCharCode(...new Uint8Array(buf));
+      const samples = new Float32Array(1000);
+      for (let i = 50; i < 1000; i++) samples[i] = 0.4;
+      return {
+        tag,
+        sampleRate: 1000,
+        length: 1000,
+        duration: 1.0,
+        numberOfChannels: 1,
+        getChannelData: () => samples,
+      };
+    }
+
+    async suspend() {
+      this.state = 'suspended';
+    }
+    async resume() {
+      this.state = 'running';
+    }
+  }
+
+  const g = globalThis as unknown as {
+    window?: Record<string, unknown>;
+    fetch?: typeof fetch;
+  };
+  const prevWindow = g.window;
+  const prevFetch = g.fetch;
+
+  const worldTagByUrl = new Map<string, string>([
+    [LOOT_PICKUP_SOUND_URL, 'LOOT_BAG'],
+    [FIRE_TRAP_SOUND_URL, 'FIRE_TRAP'],
+    [LASER_TRAP_SOUND_URL, 'LASER_TRAP'],
+  ]);
+
+  g.fetch = (async (input: RequestInfo | URL) => {
+    const url = String(input);
+    fetchedUrls.push(url);
+    const tag = worldTagByUrl.get(url);
+    if (!tag) {
+      return { ok: false, arrayBuffer: async () => new ArrayBuffer(0) } as Response;
+    }
+    const bytes = new Uint8Array(tag.length);
+    for (let i = 0; i < tag.length; i++) bytes[i] = tag.charCodeAt(i);
+    return { ok: true, arrayBuffer: async () => bytes.buffer } as Response;
+  }) as typeof fetch;
+
+  g.window = { AudioContext: MockAudioContext };
+
+  try {
+    const engine = new ArcaneAudioEngine();
+
+    // Constructor must NOT eagerly fetch the 3 world SFX
+    assert.equal(fetchedUrls.includes(LOOT_PICKUP_SOUND_URL), false);
+    assert.equal(fetchedUrls.includes(FIRE_TRAP_SOUND_URL), false);
+    assert.equal(fetchedUrls.includes(LASER_TRAP_SOUND_URL), false);
+
+    // Calling playLootPickupSound before decode initializes AudioContext & fetches lazily,
+    // and NEVER creates a synth oscillator beep!
+    engine.playLootPickupSound();
+    assert.equal(oscCount, 0);
+    assert.equal(sources.length, 0);
+
+    await new Promise((r) => setTimeout(r, 25));
+
+    // Each of the 3 new MP3s was fetched exactly once
+    assert.equal(fetchedUrls.filter((u) => u === LOOT_PICKUP_SOUND_URL).length, 1);
+    assert.equal(fetchedUrls.filter((u) => u === FIRE_TRAP_SOUND_URL).length, 1);
+    assert.equal(fetchedUrls.filter((u) => u === LASER_TRAP_SOUND_URL).length, 1);
+
+    // 1. Loot pickup plays LOOT_BAG buffer, 0 oscillators, gain 0.55, strips leading silence
+    engine.playLootPickupSound();
+    assert.equal(oscCount, 0);
+    assert.equal(sources.length, 1);
+    assert.equal(sources[0].buffer?.tag, 'LOOT_BAG');
+    assert.ok(sources[0].playbackRate.value >= 0.95 && sources[0].playbackRate.value <= 1.05);
+    assert.ok(Math.abs(sources[0].startCalls[0][1] - 0.048) < 0.001);
+    const lootGain = gains[gains.length - 1];
+    assert.equal(lootGain.gain.setCalls[0][0], 0.55);
+    sources[0].onended?.();
+    assert.equal(sources[0].disconnected, true);
+    assert.equal(lootGain.disconnected, true);
+
+    // 2. Fire trap plays FIRE_TRAP buffer, gain 0.62, strips leading silence
+    engine.playFireTrapSound();
+    assert.equal(oscCount, 0);
+    assert.equal(sources.length, 2);
+    assert.equal(sources[1].buffer?.tag, 'FIRE_TRAP');
+    assert.ok(sources[1].playbackRate.value >= 0.96 && sources[1].playbackRate.value <= 1.04);
+    assert.ok(Math.abs(sources[1].startCalls[0][1] - 0.048) < 0.001);
+    const fireGain = gains[gains.length - 1];
+    assert.equal(fireGain.gain.setCalls[0][0], 0.62);
+    sources[1].onended?.();
+    assert.equal(sources[1].disconnected, true);
+    assert.equal(fireGain.disconnected, true);
+
+    // 3. Laser trap plays LASER_TRAP buffer, gain 0.60, strips leading silence
+    engine.playLaserTrapSound();
+    assert.equal(oscCount, 0);
+    assert.equal(sources.length, 3);
+    assert.equal(sources[2].buffer?.tag, 'LASER_TRAP');
+    assert.ok(sources[2].playbackRate.value >= 0.96 && sources[2].playbackRate.value <= 1.04);
+    assert.ok(Math.abs(sources[2].startCalls[0][1] - 0.048) < 0.001);
+    const laserGain = gains[gains.length - 1];
+    assert.equal(laserGain.gain.setCalls[0][0], 0.6);
+    sources[2].onended?.();
+    assert.equal(sources[2].disconnected, true);
+    assert.equal(laserGain.disconnected, true);
+  } finally {
     g.window = prevWindow;
     g.fetch = prevFetch;
   }
