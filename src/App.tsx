@@ -123,6 +123,86 @@ const INITIAL_COOLDOWNS: Record<SpellId, number> = {
   cooldown_reset: 0,
 };
 
+function buildEquippedGearMap(
+  staffId: EquipmentId,
+  artifacts: Partial<Record<ArtifactSlot, ArtifactId>>
+): Record<string, string | null> {
+  return {
+    staff: staffId,
+    robe: artifacts.robe ?? null,
+    gloves: artifacts.gloves ?? null,
+    ring: artifacts.ring ?? null,
+    boots: artifacts.boots ?? null,
+  };
+}
+
+function resolveValidatedProfileEquipment(profile: CharacterProfileData): {
+  ownedEquipment: EquipmentId[];
+  equippedStaffId: EquipmentId;
+  ownedArtifacts: ArtifactId[];
+  equippedArtifacts: Partial<Record<ArtifactSlot, ArtifactId>>;
+} {
+  const validOwnedEquipment = profile.ownedEquipment.filter((id): id is EquipmentId =>
+    Object.prototype.hasOwnProperty.call(EQUIPMENT_CATALOG, id)
+  );
+  if (!validOwnedEquipment.includes('wand_ollivander')) {
+    validOwnedEquipment.unshift('wand_ollivander');
+  }
+
+  let validStaffId: EquipmentId = 'wand_ollivander';
+  if (
+    Object.prototype.hasOwnProperty.call(EQUIPMENT_CATALOG, profile.equippedStaffId)
+  ) {
+    validStaffId = profile.equippedStaffId;
+    if (!validOwnedEquipment.includes(validStaffId)) {
+      validOwnedEquipment.push(validStaffId);
+    }
+  }
+
+  const validOwnedArtifacts = profile.ownedArtifacts.filter((id): id is ArtifactId =>
+    Object.prototype.hasOwnProperty.call(ARTIFACT_CATALOG, id)
+  );
+
+  const validEquippedArtifacts: Partial<Record<ArtifactSlot, ArtifactId>> = {};
+  for (const slot of ['robe', 'gloves', 'ring', 'boots'] as ArtifactSlot[]) {
+    const candidate = profile.equippedArtifacts?.[slot];
+    if (
+      candidate &&
+      Object.prototype.hasOwnProperty.call(ARTIFACT_CATALOG, candidate) &&
+      ARTIFACT_CATALOG[candidate].slot === slot
+    ) {
+      validEquippedArtifacts[slot] = candidate;
+      if (!validOwnedArtifacts.includes(candidate)) {
+        validOwnedArtifacts.push(candidate);
+      }
+    }
+  }
+
+  return {
+    ownedEquipment: validOwnedEquipment,
+    equippedStaffId: validStaffId,
+    ownedArtifacts: validOwnedArtifacts,
+    equippedArtifacts: validEquippedArtifacts,
+  };
+}
+
+function loadInitialLocalSession(): {
+  characters: CharacterProfileData[];
+  activeCharacter: CharacterProfileData;
+} {
+  const owner = 'local_guest';
+  let list = loadLocalCharacters(owner);
+  if (list.length === 0) {
+    const starterId = getOrCreateGuestDeviceId();
+    const starter = createDefaultCharacterProfile(owner, 'Магистр Арканума', starterId);
+    saveLocalCharacters(owner, [starter]);
+    list = [starter];
+  }
+  const storedId = getActiveCharacterIdFromStorage(owner);
+  const chosen = (storedId && list.find((c) => c.id === storedId)) || list[0];
+  return { characters: list, activeCharacter: chosen };
+}
+
 const INITIAL_SPELL_LEVELS: Record<SpellId, number> = {
   incendio: 1,
   wingardium: 1,
@@ -478,66 +558,91 @@ export default function App() {
   const [joyKnobOffset, setJoyKnobOffset] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
   const [roomInputCode, setRoomInputCode] = useState('');
 
+  // Resolve saved local character profile synchronously on first render so saved gear is never wiped or missed on mount
+  const initialSessionRef = useRef<{
+    characters: CharacterProfileData[];
+    activeCharacter: CharacterProfileData;
+    validatedEquip: ReturnType<typeof resolveValidatedProfileEquipment>;
+  } | null>(null);
+  if (!initialSessionRef.current) {
+    const loaded = loadInitialLocalSession();
+    initialSessionRef.current = {
+      characters: loaded.characters,
+      activeCharacter: loaded.activeCharacter,
+      validatedEquip: resolveValidatedProfileEquipment(loaded.activeCharacter),
+    };
+  }
+  const initialProfile = initialSessionRef.current.activeCharacter;
+  const initialEquip = initialSessionRef.current.validatedEquip;
+
   // Player Progression, Inventory & Customization State
-  const [playerLevel, setPlayerLevel] = useState(1);
-  const [playerXp, setPlayerXp] = useState(0);
-  const [gestureMasteryLevel, setGestureMasteryLevel] = useState(1);
+  const [playerLevel, setPlayerLevel] = useState(initialProfile.playerLevel);
+  const [playerXp, setPlayerXp] = useState(initialProfile.playerXp);
+  const [gestureMasteryLevel, setGestureMasteryLevel] = useState(
+    initialProfile.gestureMasteryLevel
+  );
   const [selectedSpellId, setSelectedSpellId] = useState<SpellId>('incendio');
-  const [spellLevels, setSpellLevels] = useState<Record<SpellId, number>>(INITIAL_SPELL_LEVELS);
-  const [reagentInventory, setReagentInventory] = useState<Record<ReagentId, number>>({
-    ancient_wood: 3,
-    mandrake_root: 1,
-    rat_hair: 0,
-    rat_meat: 2,
-    bat_meat: 2,
-    boar_meat: 0,
-    boar_tusk: 0,
-    bear_meat: 0,
-    gargoyle_heart: 0,
-    harpy_feather: 0,
-    dark_core_shard: 0,
-    ice_dragon_scale: 0,
-    fire_essence: 0,
-    water_essence: 0,
-    earth_essence: 0,
-    bird_meat: 0,
-    scarab_meat: 0,
-  });
-  const [craftedPotions, setCraftedPotions] = useState<CraftedPotionItem[]>([]);
+  const [spellLevels, setSpellLevels] = useState<Record<SpellId, number>>(() => ({
+    ...INITIAL_SPELL_LEVELS,
+    ...initialProfile.spellLevels,
+  }));
+  const [reagentInventory, setReagentInventory] = useState<Record<ReagentId, number>>(() => ({
+    ...createDefaultCharacterProfile(
+      initialProfile.ownerId,
+      initialProfile.name,
+      initialProfile.id
+    ).reagentInventory,
+    ...initialProfile.reagentInventory,
+  }));
+  const [craftedPotions, setCraftedPotions] = useState<CraftedPotionItem[]>(
+    () => initialProfile.craftedPotions || []
+  );
   const [cookedFoods, setCookedFoods] = useState<
     Array<CookedRatFoodItem | CookedBoarFoodItem | CookedBearFoodItem>
-  >([]);
-  const [cookedBatFoods, setCookedBatFoods] = useState<CookedBatFoodItem[]>([]);
-  const [ownedEquipment, setOwnedEquipment] = useState<EquipmentId[]>(['wand_ollivander']);
-  const [equippedStaffId, setEquippedStaffId] = useState<EquipmentId>('wand_ollivander');
-  const [ownedArtifacts, setOwnedArtifacts] = useState<ArtifactId[]>([]);
+  >(() => initialProfile.cookedFoods || []);
+  const [cookedBatFoods, setCookedBatFoods] = useState<CookedBatFoodItem[]>(
+    () => initialProfile.cookedBatFoods || []
+  );
+  const [ownedEquipment, setOwnedEquipment] = useState<EquipmentId[]>(
+    () => initialEquip.ownedEquipment
+  );
+  const [equippedStaffId, setEquippedStaffId] = useState<EquipmentId>(
+    initialEquip.equippedStaffId
+  );
+  const [ownedArtifacts, setOwnedArtifacts] = useState<ArtifactId[]>(
+    () => initialEquip.ownedArtifacts
+  );
   const [equippedArtifacts, setEquippedArtifacts] = useState<
     Partial<Record<ArtifactSlot, ArtifactId>>
-  >({});
-  const [quests, setQuests] = useState<QuestDef[]>(INITIAL_QUESTS);
+  >(() => initialEquip.equippedArtifacts);
+  const [quests, setQuests] = useState<QuestDef[]>(() =>
+    INITIAL_QUESTS.map((q) =>
+      initialProfile.claimedQuestIds.includes(q.id)
+        ? { ...q, currentCount: q.targetCount, completed: true, claimed: true }
+        : { ...q }
+    )
+  );
   const [questCompletedBanner, setQuestCompletedBanner] = useState<string | null>(null);
 
   // Multi-Character & Diablo Difficulty State
   const [accountModalOpen, setAccountModalOpen] = useState(false);
   const [newCharNameInput, setNewCharNameInput] = useState('');
-  const [characters, setCharacters] = useState<CharacterProfileData[]>(() => {
-    const existing = loadLocalCharacters('local_guest');
-    if (existing.length > 0) return existing;
-    const starterId = getOrCreateGuestDeviceId();
-    const starter = createDefaultCharacterProfile('local_guest', 'Магистр Арканума', starterId);
-    saveLocalCharacters('local_guest', [starter]);
-    return [starter];
-  });
-  const [activeCharacterId, setActiveCharacterId] = useState<string>(() => {
-    const storedId = getActiveCharacterIdFromStorage('local_guest');
-    const existing = loadLocalCharacters('local_guest');
-    if (storedId && existing.some((c) => c.id === storedId)) return storedId;
-    return existing[0]?.id || getOrCreateGuestDeviceId();
-  });
-  const [selectedDifficulty, setSelectedDifficulty] = useState<DifficultyTier>(1);
-  const [highestUnlockedDifficulty, setHighestUnlockedDifficulty] = useState<DifficultyTier>(1);
-  const [unlockedStageD1, setUnlockedStageD1] = useState<1 | 2 | 3 | 4 | 5>(1);
-  const [unlockedStageD2, setUnlockedStageD2] = useState<1 | 2 | 3 | 4 | 5>(1);
+  const [characters, setCharacters] = useState<CharacterProfileData[]>(
+    () => initialSessionRef.current!.characters
+  );
+  const [activeCharacterId, setActiveCharacterId] = useState<string>(initialProfile.id);
+  const [selectedDifficulty, setSelectedDifficulty] = useState<DifficultyTier>(
+    initialProfile.selectedDifficulty
+  );
+  const [highestUnlockedDifficulty, setHighestUnlockedDifficulty] = useState<DifficultyTier>(
+    initialProfile.highestUnlockedDifficulty
+  );
+  const [unlockedStageD1, setUnlockedStageD1] = useState<1 | 2 | 3 | 4 | 5>(
+    initialProfile.unlockedStageD1
+  );
+  const [unlockedStageD2, setUnlockedStageD2] = useState<1 | 2 | 3 | 4 | 5>(
+    initialProfile.unlockedStageD2
+  );
   const isApplyingCharacterRef = useRef(false);
 
   // Push-To-Talk Voice Recognition State ([R] key)
@@ -601,7 +706,7 @@ export default function App() {
   // Multiplayer MQTT (WebSockets) State
   const [selfPlayerId] = useState(() => getOrCreateSessionPlayerId());
   const [pvpRoom, setPvpRoom] = useState('');
-  const [pvpPlayerName, setPvpPlayerName] = useState('Магистр Арканума');
+  const [pvpPlayerName, setPvpPlayerName] = useState(initialProfile.name);
   const [pvpConnected, setPvpConnected] = useState(false);
   const [remotePlayers, setRemotePlayers] = useState<RemotePlayerState[]>([]);
   const shieldActiveRef = useRef(false);
@@ -852,6 +957,7 @@ export default function App() {
   // Apply a CharacterProfileData snapshot into live React & 3D Engine state
   const applyCharacterProfileToState = useCallback((rawProfile: CharacterProfileData) => {
     const profile = sanitizeCharacterProfile(rawProfile, rawProfile.ownerId || 'local_guest');
+    const validatedEquip = resolveValidatedProfileEquipment(profile);
     const isSameCharWhilePlaying =
       stateRef.current.gameState === 'playing' &&
       stateRef.current.activeCharacterId === profile.id;
@@ -860,6 +966,9 @@ export default function App() {
     stateRef.current.activeCharacterId = profile.id;
     stateRef.current.playerLevel = profile.playerLevel;
     stateRef.current.playerXp = profile.playerXp;
+    stateRef.current.equippedStaffId = validatedEquip.equippedStaffId;
+    stateRef.current.ownedArtifacts = validatedEquip.ownedArtifacts;
+    stateRef.current.equippedArtifacts = validatedEquip.equippedArtifacts;
     setActiveCharacterId(profile.id);
     setPvpPlayerName(profile.name);
     setPlayerLevel(profile.playerLevel);
@@ -869,10 +978,10 @@ export default function App() {
     setHighestUnlockedDifficulty(profile.highestUnlockedDifficulty);
     setUnlockedStageD1(profile.unlockedStageD1);
     setUnlockedStageD2(profile.unlockedStageD2);
-    setEquippedStaffId(profile.equippedStaffId);
-    setOwnedEquipment(profile.ownedEquipment);
-    setOwnedArtifacts(profile.ownedArtifacts);
-    setEquippedArtifacts(profile.equippedArtifacts);
+    setEquippedStaffId(validatedEquip.equippedStaffId);
+    setOwnedEquipment(validatedEquip.ownedEquipment);
+    setOwnedArtifacts(validatedEquip.ownedArtifacts);
+    setEquippedArtifacts(validatedEquip.equippedArtifacts);
     setSpellLevels({ ...INITIAL_SPELL_LEVELS, ...profile.spellLevels });
     setReagentInventory({
       ...createDefaultCharacterProfile(profile.ownerId, profile.name, profile.id).reagentInventory,
@@ -895,8 +1004,6 @@ export default function App() {
 
     if (worldRef.current) {
       worldRef.current.setDifficultyTier(profile.selectedDifficulty);
-      worldRef.current.setEquippedStaff(profile.equippedStaffId);
-      worldRef.current.setEquippedArtifacts(profile.equippedArtifacts);
       worldRef.current.restoreCharacterPet(
         profile.tamedPetSpecies,
         profile.tamedPetLevel,
@@ -905,6 +1012,13 @@ export default function App() {
       );
       // Never overwrite current HP/MP if already playing the same character
       worldRef.current.setPlayerBaseLevel(profile.playerLevel, !isSameCharWhilePlaying);
+      worldRef.current.applyEquippedGear(
+        buildEquippedGearMap(
+          validatedEquip.equippedStaffId,
+          validatedEquip.equippedArtifacts
+        ),
+        { refillVitals: !isSameCharWhilePlaying }
+      );
     }
 
     window.setTimeout(() => {
@@ -912,17 +1026,30 @@ export default function App() {
     }, 60);
   }, []);
 
-  // Load initial local character on first mount
+  // Automatically keep 3D engine and MQTT co-op state synced whenever equipped staff or artifacts change
   useEffect(() => {
-    const owner = 'local_guest';
-    const localChars = loadLocalCharacters(owner);
-    const storedActiveId = getActiveCharacterIdFromStorage(owner);
-    const chosen = localChars.find((c) => c.id === storedActiveId) || localChars[0];
-    if (chosen) {
-      applyCharacterProfileToState(chosen);
+    stateRef.current.equippedStaffId = equippedStaffId;
+    stateRef.current.equippedArtifacts = equippedArtifacts;
+    const world = worldRef.current;
+    if (world) {
+      world.applyEquippedGear(
+        buildEquippedGearMap(equippedStaffId, equippedArtifacts),
+        { refillVitals: false }
+      );
+      roomSessionRef.current?.sendMove({
+        x: world.playerPos.x,
+        y: world.playerPos.y,
+        z: world.playerPos.z,
+        rotY: world.yaw,
+        hp: world.hp,
+        maxHp: world.maxHp,
+        shieldActive: shieldActiveRef.current,
+        name: stateRef.current.pvpPlayerName,
+        staffId: equippedStaffId,
+        level: stateRef.current.playerLevel,
+      });
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [equippedStaffId, equippedArtifacts]);
 
   const charactersRef = useRef<CharacterProfileData[]>(characters);
   charactersRef.current = characters;
@@ -1478,6 +1605,13 @@ export default function App() {
           setEndStats(null);
           setGameState('playing');
           worldRef.current?.resetRun('labyrinth', data.labyrinthStage);
+          worldRef.current?.applyEquippedGear(
+            buildEquippedGearMap(
+              stateRef.current.equippedStaffId,
+              stateRef.current.equippedArtifacts
+            ),
+            { refillVitals: true }
+          );
           showToast(
             `🤝 Совместная игра в комнате «${data.room}» началась (Этап ${data.labyrinthStage})!`
           );
@@ -1836,8 +1970,28 @@ export default function App() {
     engine.setControlScheme(stateRef.current.controlScheme);
     engine.setRadarEnabled(true);
     (window as unknown as { __voxWorld?: ArcaneWorldEngine }).__voxWorld = engine;
+
+    const activeInitProfile =
+      charactersRef.current.find((c) => c.id === stateRef.current.activeCharacterId) ||
+      charactersRef.current[0];
+    if (activeInitProfile) {
+      engine.setDifficultyTier(activeInitProfile.selectedDifficulty);
+      engine.restoreCharacterPet(
+        activeInitProfile.tamedPetSpecies,
+        activeInitProfile.tamedPetLevel,
+        activeInitProfile.tamedPetTrainingStep,
+        activeInitProfile.tamedPetXp
+      );
+    }
+    engine.setPlayerBaseLevel(stateRef.current.playerLevel, true);
+    const loadedEquipped = buildEquippedGearMap(
+      stateRef.current.equippedStaffId,
+      stateRef.current.equippedArtifacts
+    );
+    engine.applyEquippedGear(loadedEquipped, { refillVitals: true });
     if (initialModeParam !== 'arena') {
       engine.loadMapMode(initialModeParam);
+      engine.applyEquippedGear(loadedEquipped, { refillVitals: true });
     }
     if (initialAutoStart) {
       engine.setMode('playing');
@@ -1984,6 +2138,13 @@ export default function App() {
       setGameState('playing');
       if (worldRef.current) {
         worldRef.current.resetRun(targetMode, initialStage);
+        worldRef.current.applyEquippedGear(
+          buildEquippedGearMap(
+            stateRef.current.equippedStaffId,
+            stateRef.current.equippedArtifacts
+          ),
+          { refillVitals: true }
+        );
       }
     },
     []

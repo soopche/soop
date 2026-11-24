@@ -6,6 +6,8 @@ import {
   buildRollingBoulderMesh,
   buildSkeletonShieldBarrierMesh,
   buildEarthquakeLineVisual,
+  isPointInsideEarthquakeStrip,
+  resolveEquippedGearSnapshot,
   isMobileTouchDevice,
   computeRendererGraphicsConfig,
   LOOT_WALKOVER_PICKUP_RADIUS,
@@ -135,27 +137,79 @@ test('buildSkeletonShieldBarrierMesh creates curved translucent cyan-gold barrie
   assert.ok(box.max.z > 1.1, `curved shield arc must protrude forward along +Z, got max.z=${box.max.z}`);
 });
 
-test('buildEarthquakeLineVisual places warning strip and hidden rock spikes strictly FORWARD along +Z', () => {
+test('buildEarthquakeLineVisual places warning strip and hidden rock spikes strictly FORWARD along +Z and isPointInsideEarthquakeStrip covers entire rotated strip with zero gaps', () => {
   const length = 14.5;
-  const width = 2.6;
+  const width = 2.4;
   const { group, stripMesh, spikesGroup } = buildEarthquakeLineVisual(length, width);
   group.updateMatrixWorld(true);
 
   assert.equal(spikesGroup.visible, false, 'earthquake rock spikes must start hidden during telegraph');
+  assert.equal(stripMesh.position.x, 0);
+  assert.equal(stripMesh.position.y, 0.04);
+  assert.equal(stripMesh.position.z, length / 2);
 
   const stripBox = new THREE.Box3().setFromObject(stripMesh);
   assert.ok(
     stripBox.min.z >= -0.01 && stripBox.max.z >= length - 0.05,
     `earthquake floor strip must extend strictly forward along +Z [0, ${length}], got [${stripBox.min.z}, ${stripBox.max.z}]`
   );
+  assert.ok(
+    Math.abs(stripBox.min.x + width / 2) < 0.01 && Math.abs(stripBox.max.x - width / 2) < 0.01,
+    `earthquake floor strip width must span [-${width / 2}, +${width / 2}], got [${stripBox.min.x}, ${stripBox.max.x}]`
+  );
 
   spikesGroup.visible = true;
   group.updateMatrixWorld(true);
+  assert.ok(spikesGroup.children.length >= 30, 'spikesGroup must densely fill the strip with staggered rows');
   const spikesBox = new THREE.Box3().setFromObject(spikesGroup);
   assert.ok(
     spikesBox.min.z > 0 && spikesBox.max.z <= length,
     `earthquake rock spikes must align strictly forward along +Z, got [${spikesBox.min.z}, ${spikesBox.max.z}]`
   );
+
+  // Rotate and translate group in world space, then test continuous hitbox via worldToLocal()
+  const dir = new THREE.Vector3(0.6, 0, -0.8).normalize();
+  const origin = new THREE.Vector3(12, 0.06, -5);
+  group.position.copy(origin);
+  group.rotation.y = Math.atan2(dir.x, dir.z);
+  group.updateMatrixWorld(true);
+
+  const right = new THREE.Vector3(dir.z, 0, -dir.x);
+  const scratch = new THREE.Vector3();
+
+  // Every 0.25m along the entire length (including gaps between spike rows) and on both edges must hit
+  for (let d = 0; d <= length; d += 0.25) {
+    for (const lat of [-width * 0.5, 0, width * 0.5]) {
+      const worldPoint = origin
+        .clone()
+        .addScaledVector(dir, d)
+        .addScaledVector(right, lat);
+      worldPoint.y = 0.0;
+      assert.equal(
+        isPointInsideEarthquakeStrip(group, worldPoint, length, width, scratch),
+        true,
+        `expected hit at forward=${d}, lateral=${lat}`
+      );
+    }
+  }
+
+  // Outside lateral margin (> width/2 + 0.55) must NOT hit
+  const outsideSide = origin
+    .clone()
+    .addScaledVector(dir, length * 0.5)
+    .addScaledVector(right, width * 0.5 + 0.75);
+  outsideSide.y = 0;
+  assert.equal(isPointInsideEarthquakeStrip(group, outsideSide, length, width, scratch), false);
+
+  // Far behind origin (< -0.45) must NOT hit
+  const behind = origin.clone().addScaledVector(dir, -1.0);
+  behind.y = 0;
+  assert.equal(isPointInsideEarthquakeStrip(group, behind, length, width, scratch), false);
+
+  // Airborne player (y >= 3.2) must NOT hit
+  const airborne = origin.clone().addScaledVector(dir, length * 0.5);
+  airborne.y = 3.5;
+  assert.equal(isPointInsideEarthquakeStrip(group, airborne, length, width, scratch), false);
 });
 
 test('computeRendererGraphicsConfig caps mobile high DPR at 1.35 and disables shadows while preserving desktop settings', () => {
@@ -433,6 +487,45 @@ test('computeSafeGroundDropPosition places dropped items 2.4m ahead on floor y=0
   assert.equal(arenaDrop.y, 0.12);
   assert.ok(Math.hypot(arenaDrop.x, arenaDrop.z) <= 22.51);
 });
+
+test('resolveEquippedGearSnapshot validates equipment IDs against catalogs and computes all derived bonuses', () => {
+  const valid = resolveEquippedGearSnapshot({
+    staff: 'staff_frost_dragon',
+    robe: 'robe_3',
+    gloves: 'gloves_3',
+    ring: 'ring_2',
+    boots: 'boots_2',
+  });
+  assert.equal(valid.cleanEquipped.staff, 'staff_frost_dragon');
+  assert.equal(valid.cleanEquipped.robe, 'robe_3');
+  assert.equal(valid.cleanEquipped.gloves, 'gloves_3');
+  assert.equal(valid.cleanEquipped.ring, 'ring_2');
+  assert.equal(valid.cleanEquipped.boots, 'boots_2');
+  assert.equal(valid.bonuses.staffId, 'staff_frost_dragon');
+  assert.equal(valid.bonuses.gemColor, EQUIPMENT_CATALOG.staff_frost_dragon.gemColor);
+  assert.ok(valid.bonuses.bonusMaxHp > 0);
+  assert.ok(valid.bonuses.bonusMaxMp > 0);
+  assert.ok(valid.bonuses.mpRegenBonus > 0);
+  assert.ok(valid.bonuses.moveSpeedBonusPercent > 0);
+  assert.ok(valid.bonuses.damageReductionPercent > 0);
+  assert.ok(valid.bonuses.spellDamageMultiplier > EQUIPMENT_CATALOG.staff_frost_dragon.powerBonus);
+
+  // Invalid IDs and slot mismatches safely fall back without throwing
+  const sanitized = resolveEquippedGearSnapshot({
+    staff: 'nonexistent_staff',
+    robe: 'boots_1', // wrong slot
+    gloves: 'invalid_item',
+    ring: null,
+    boots: 'boots_1',
+  });
+  assert.equal(sanitized.cleanEquipped.staff, 'wand_ollivander');
+  assert.equal(sanitized.cleanEquipped.robe, null);
+  assert.equal(sanitized.cleanEquipped.gloves, null);
+  assert.equal(sanitized.cleanEquipped.ring, null);
+  assert.equal(sanitized.cleanEquipped.boots, 'boots_1');
+  assert.equal(sanitized.bonuses.gemColor, EQUIPMENT_CATALOG.wand_ollivander.gemColor);
+});
+
 
 
 

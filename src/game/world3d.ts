@@ -56,6 +56,7 @@ import {
   FROST_WIND_TELEGRAPH_SEC,
   applyCooldownResetToSpellCooldowns,
   COOLDOWN_RESET_BASE_COOLDOWN_SEC,
+  ARTIFACT_CATALOG,
   getCombinedArtifactBonuses,
   getDeterministicEnemyId,
   getDiabloDifficultyMultipliers,
@@ -642,11 +643,11 @@ interface EarthquakeLineActor {
   origin: THREE.Vector3;
   direction: THREE.Vector3;
   length: number;
-  width: number;
+  stripWidth: number;
   telegraphTimer: number;
-  remainingSec: number;
+  activeTimer: number;
   damage: number;
-  hasHitPlayer: boolean;
+  hasDamagedPlayer: boolean;
   group: THREE.Group;
   stripMesh: THREE.Mesh;
   spikesGroup: THREE.Group;
@@ -965,8 +966,16 @@ export class ArcaneWorldEngine {
   private wandTipLight!: THREE.PointLight;
   private castRecoil = 0;
   private gestureAimOffset = new THREE.Vector2(0, 0);
+  public equipped: Record<string, string | null> = {
+    staff: 'wand_ollivander',
+    robe: null,
+    gloves: null,
+    ring: null,
+    boots: null,
+  };
   private equippedStaffId: EquipmentId = 'wand_ollivander';
   private equippedArtifacts: Partial<Record<ArtifactSlot, ArtifactId>> = {};
+  public equipmentBonuses: AppliedEquipmentBonuses = resolveEquippedGearSnapshot(this.equipped).bonuses;
   public testInvulnerable = false;
   public simplifiedGraphics = false;
   public graphicsQuality: GraphicsQuality = 'high';
@@ -1744,7 +1753,7 @@ export class ArcaneWorldEngine {
     this.rebuildSkyEnvironment();
     this.applyAtmosphereForMapMode();
     this.spawnAmbientCritters();
-    this.pushHudSnapshot();
+    this.applyEquippedGear(this.equipped, { refillVitals: false });
   }
 
   private buildArenaEnvironment() {
@@ -3345,15 +3354,49 @@ export class ArcaneWorldEngine {
     return true;
   }
 
+  /**
+   * Single source of truth for applying equipped staff & wearable artifacts on the 3D engine.
+   * Validates IDs against EQUIPMENT_CATALOG / ARTIFACT_CATALOG, recalculates derived stats & maxHp/maxMp,
+   * updates the 3D first-person wand/staff mesh & gem color, refills or clamps vitals, and emits HUD state.
+   */
+  public applyEquippedGear(
+    equipped: Record<string, string | null>,
+    options?: { refillVitals?: boolean }
+  ) {
+    const { cleanEquipped, bonuses } = resolveEquippedGearSnapshot(equipped);
+    this.equipped = cleanEquipped;
+    this.equippedStaffId = bonuses.staffId;
+    this.equippedArtifacts = { ...bonuses.artifacts };
+    this.equipmentBonuses = bonuses;
+
+    this.recomputeMaxVitals(false);
+    if (options?.refillVitals) {
+      this.hp = this.maxHp;
+      this.mp = this.maxMp;
+    } else {
+      this.hp = Math.min(this.hp, this.maxHp);
+      this.mp = Math.min(this.mp, this.maxMp);
+    }
+
+    this.rebuildWandMesh(this.equippedStaffId);
+    this.pushHudSnapshot();
+  }
+
   public setEquippedStaff(staffId: EquipmentId) {
-    this.equippedStaffId = staffId;
-    this.rebuildWandMesh(staffId);
+    this.applyEquippedGear({ ...this.equipped, staff: staffId }, { refillVitals: false });
   }
 
   public setEquippedArtifacts(equipped: Partial<Record<ArtifactSlot, ArtifactId>>) {
-    this.equippedArtifacts = { ...equipped };
-    this.recomputeMaxVitals();
-    this.pushHudSnapshot();
+    this.applyEquippedGear(
+      {
+        staff: this.equippedStaffId,
+        robe: equipped.robe ?? null,
+        gloves: equipped.gloves ?? null,
+        ring: equipped.ring ?? null,
+        boots: equipped.boots ?? null,
+      },
+      { refillVitals: false }
+    );
   }
 
   public toggleTestInvulnerability(): boolean {
@@ -3421,16 +3464,14 @@ export class ArcaneWorldEngine {
    * - Large multi-faceted glowing crystal spearhead + floating arcane sparkles
    */
   private rebuildWandMesh(staffId: EquipmentId) {
+    if (!this.wandMountGroup) return;
+    this.disposeHierarchy(this.wandMountGroup);
     while (this.wandMountGroup.children.length > 0) {
       this.wandMountGroup.remove(this.wandMountGroup.children[0]);
     }
 
     const def = EQUIPMENT_CATALOG[staffId] || EQUIPMENT_CATALOG.wand_ollivander;
-    // Use radiant ice-cyan crystal glow for Ollivander & Frost Dragon per Reference Image 1, emerald for Yew, violet for Coven
-    const crystalHex =
-      staffId === 'wand_ollivander' || staffId === 'staff_frost_dragon'
-        ? '#38bdf8'
-        : def.gemColor;
+    const crystalHex = def.gemColor || '#38bdf8';
 
     const woodMat = new THREE.MeshStandardMaterial({
       color: def.primaryColor,
@@ -3571,7 +3612,9 @@ export class ArcaneWorldEngine {
       wandPivot.add(mote);
     }
 
-    this.wandTipLight.color.set(crystalHex);
+    if (this.wandTipLight) {
+      this.wandTipLight.color.set(crystalHex);
+    }
   }
 
   private initParticlePool() {
@@ -10998,26 +11041,32 @@ export class ArcaneWorldEngine {
    * Shows a pulsing red-orange forward floor telegraph along +Z for 1.0s before erupting rock spikes and dealing damage for 0.75s.
    */
   private spawnEarthquakeLine(origin: THREE.Vector3, dir: THREE.Vector3, damage: number) {
-    const flatDir = dir.clone().setY(0).normalize();
+    const flatDir = dir.clone().setY(0);
+    if (flatDir.lengthSq() < 1e-6) {
+      flatDir.set(0, 0, 1);
+    } else {
+      flatDir.normalize();
+    }
     const length = SKELETON_EARTHQUAKE_LENGTH;
-    const width = SKELETON_EARTHQUAKE_WIDTH;
+    const stripWidth = SKELETON_EARTHQUAKE_WIDTH;
 
-    const { group, stripMesh, spikesGroup } = buildEarthquakeLineVisual(length, width);
+    const { group, stripMesh, spikesGroup } = buildEarthquakeLineVisual(length, stripWidth);
     group.position.set(origin.x, 0.06, origin.z);
     group.rotation.y = Math.atan2(flatDir.x, flatDir.z);
 
     this.worldContentGroup.add(group);
+    group.updateMatrixWorld(true);
 
     this.earthquakeLines.push({
       id: `eq_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
       origin: new THREE.Vector3(origin.x, 0, origin.z),
       direction: flatDir,
       length,
-      width,
+      stripWidth,
       telegraphTimer: SKELETON_EARTHQUAKE_TELEGRAPH_SEC,
-      remainingSec: SKELETON_EARTHQUAKE_ACTIVE_SEC,
+      activeTimer: SKELETON_EARTHQUAKE_ACTIVE_SEC,
       damage,
-      hasHitPlayer: false,
+      hasDamagedPlayer: false,
       group,
       stripMesh,
       spikesGroup,
@@ -12595,44 +12644,47 @@ export class ArcaneWorldEngine {
             6.5
           );
         }
-        continue;
+      } else {
+        eq.activeTimer -= dt;
+        if (eq.activeTimer <= 0) {
+          this.worldContentGroup.remove(eq.group);
+          this.disposeHierarchy(eq.group);
+          this.earthquakeLines.splice(i, 1);
+          continue;
+        }
       }
 
-      eq.remainingSec -= dt;
-      if (eq.remainingSec <= 0) {
-        this.worldContentGroup.remove(eq.group);
-        this.disposeHierarchy(eq.group);
-        this.earthquakeLines.splice(i, 1);
-        continue;
-      }
-      if (!eq.hasHitPlayer && this.mode === 'playing') {
-        const toPlayerX = this.playerPos.x - eq.origin.x;
-        const toPlayerZ = this.playerPos.z - eq.origin.z;
-        const forwardProj = toPlayerX * eq.direction.x + toPlayerZ * eq.direction.z;
-        const lateralDist = Math.abs(toPlayerX * -eq.direction.z + toPlayerZ * eq.direction.x);
-        if (forwardProj >= -0.4 && forwardProj <= eq.length && lateralDist <= eq.width * 0.58) {
-          // Player-built walls and labyrinth walls block the earthquake shockwave!
-          const blockedByWall = segmentHitsWall(
-            eq.origin.x,
-            eq.origin.z,
-            this.playerPos.x,
-            this.playerPos.z,
-            this.getActiveLabyrinthWalls(),
-            0.22
-          );
-          if (!blockedByWall) {
-            eq.hasHitPlayer = true;
-            this.damagePlayer(eq.damage);
-            this.spawnParticles(_v1.copy(this.playerPos).setY(0.9), 0xf59e0b, 20, 6.0);
-            this.lastCastBanner = {
-              spellName: `🔨 Землетрясение молотом! -${eq.damage} ОЗ (полосой по земле)!`,
-              qualityPercent: 100,
-              damage: eq.damage,
-              detail: '',
-              color: '#f59e0b',
-              timestamp: performance.now(),
-            };
-          }
+      if (
+        eq.telegraphTimer <= 0 &&
+        eq.activeTimer > 0 &&
+        !eq.hasDamagedPlayer &&
+        this.mode === 'playing'
+      ) {
+        if (
+          isPointInsideEarthquakeStrip(
+            eq.group,
+            this.playerPos,
+            eq.length,
+            eq.stripWidth,
+            _v3
+          )
+        ) {
+          const hitDamage = this.getScaledEnemyDamage(22);
+          eq.hasDamagedPlayer = true;
+          this.damagePlayer(hitDamage);
+          this.playerVel.x += eq.direction.x * 5.5;
+          this.playerVel.z += eq.direction.z * 5.5;
+          this.playerPos.x += eq.direction.x * 0.35;
+          this.playerPos.z += eq.direction.z * 0.35;
+          this.spawnParticles(_v1.copy(this.playerPos).setY(0.9), 0xf59e0b, 20, 6.0);
+          this.lastCastBanner = {
+            spellName: `🔨 Землетрясение молотом! -${hitDamage} ОЗ (полосой по земле)!`,
+            qualityPercent: 100,
+            damage: hitDamage,
+            detail: '',
+            color: '#f59e0b',
+            timestamp: performance.now(),
+          };
         }
       }
     }
@@ -17100,33 +17152,140 @@ export function buildSkeletonShieldBarrierMesh(): THREE.Mesh {
   return barrierMesh;
 }
 
+export interface AppliedEquipmentBonuses {
+  staffId: EquipmentId;
+  staffPowerBonus: number;
+  gestureForgiveness: number;
+  gemColor: string;
+  artifacts: Partial<Record<ArtifactSlot, ArtifactId>>;
+  bonusMaxHp: number;
+  bonusMaxMp: number;
+  spellDamageMultiplier: number;
+  mpRegenBonus: number;
+  moveSpeedBonusPercent: number;
+  damageReductionPercent: number;
+  evasionPercent: number;
+  cooldownReductionSec: number;
+  teleportRangeBonus: number;
+}
+
+/**
+ * Validates a raw equipped gear map against EQUIPMENT_CATALOG & ARTIFACT_CATALOG
+ * and computes all derived player bonuses deterministically.
+ */
+export function resolveEquippedGearSnapshot(
+  equipped: Record<string, string | null> | null | undefined
+): {
+  cleanEquipped: Record<string, string | null>;
+  bonuses: AppliedEquipmentBonuses;
+} {
+  const rawStaff = equipped?.staff;
+  const staffId: EquipmentId =
+    typeof rawStaff === 'string' && Object.prototype.hasOwnProperty.call(EQUIPMENT_CATALOG, rawStaff)
+      ? (rawStaff as EquipmentId)
+      : 'wand_ollivander';
+  const staffDef = EQUIPMENT_CATALOG[staffId];
+
+  const validSlots: ArtifactSlot[] = ['robe', 'gloves', 'ring', 'boots'];
+  const artifacts: Partial<Record<ArtifactSlot, ArtifactId>> = {};
+  const cleanEquipped: Record<string, string | null> = {
+    staff: staffId,
+    robe: null,
+    gloves: null,
+    ring: null,
+    boots: null,
+  };
+
+  if (equipped && typeof equipped === 'object') {
+    for (const slot of validSlots) {
+      const rawId = equipped[slot];
+      if (
+        typeof rawId === 'string' &&
+        Object.prototype.hasOwnProperty.call(ARTIFACT_CATALOG, rawId)
+      ) {
+        const artDef = ARTIFACT_CATALOG[rawId as ArtifactId];
+        if (artDef && artDef.slot === slot) {
+          artifacts[slot] = artDef.id;
+          cleanEquipped[slot] = artDef.id;
+        }
+      }
+    }
+  }
+
+  const artBonuses = getCombinedArtifactBonuses(artifacts);
+  const spellDamageMultiplier = Number(
+    (staffDef.powerBonus * (1 + artBonuses.spellDamageBonusPercent / 100)).toFixed(4)
+  );
+
+  return {
+    cleanEquipped,
+    bonuses: {
+      staffId,
+      staffPowerBonus: staffDef.powerBonus,
+      gestureForgiveness: staffDef.gestureForgiveness,
+      gemColor: staffDef.gemColor,
+      artifacts,
+      bonusMaxHp: artBonuses.bonusMaxHp,
+      bonusMaxMp: artBonuses.bonusMaxMp,
+      spellDamageMultiplier,
+      mpRegenBonus: artBonuses.mpRegenBonus,
+      moveSpeedBonusPercent: artBonuses.moveSpeedBonusPercent,
+      damageReductionPercent: artBonuses.damageReductionPercent,
+      evasionPercent: artBonuses.evasionPercent,
+      cooldownReductionSec: artBonuses.cooldownReductionSec,
+      teleportRangeBonus: artBonuses.teleportRangeBonus,
+    },
+  };
+}
+
+/**
+ * Checks whether a world-space player position falls inside the continuous rectangular
+ * Skeleton Hammer & Shield earthquake warning strip by transforming directly into the strip's
+ * local space via `group.worldToLocal()`. Guarantees zero safe gaps between individual spikes.
+ */
+export function isPointInsideEarthquakeStrip(
+  group: THREE.Group,
+  worldPos: THREE.Vector3,
+  length: number,
+  stripWidth: number,
+  scratchVec: THREE.Vector3
+): boolean {
+  group.updateMatrixWorld(false);
+  const localP = scratchVec.copy(worldPos);
+  group.worldToLocal(localP);
+  return (
+    localP.z >= -0.45 &&
+    localP.z <= length + 0.45 &&
+    Math.abs(localP.x) <= stripWidth * 0.5 + 0.55 &&
+    worldPos.y < 3.2
+  );
+}
+
 /**
  * Builds the forward (+Z) Earthquake Line telegraph strip and initially hidden rock spikes group
  * for Skeleton Hammer & Shield (`skeleton_hammer_shield`).
- * Uses `translate(0, length / 2, 0)` + `rotateX(+Math.PI / 2)` so the warning strip extends strictly
- * forward along +Z ([0, +length]), matching the rock spikes and `group.rotation.y`.
+ * Uses `BoxGeometry(stripWidth, 0.06, length)` positioned at local `(0, 0.04, length / 2)`
+ * so the warning road spans strictly `localX ∈ [-stripWidth/2, +stripWidth/2]` and `localZ ∈ [0, length]`.
  */
 export function buildEarthquakeLineVisual(
   length: number,
-  width: number
+  stripWidth: number
 ): { group: THREE.Group; stripMesh: THREE.Mesh; spikesGroup: THREE.Group } {
   const group = new THREE.Group();
   group.name = 'earthquake_line_group';
 
-  const stripGeo = new THREE.PlaneGeometry(width, length);
-  stripGeo.translate(0, length / 2, 0);
-  stripGeo.rotateX(Math.PI / 2);
-
+  const stripGeo = new THREE.BoxGeometry(stripWidth, 0.06, length);
   const stripMat = new THREE.MeshBasicMaterial({
     color: 0xef4444,
     transparent: true,
     opacity: 0.78,
-    side: THREE.DoubleSide,
     depthWrite: false,
   });
   const stripMesh = new THREE.Mesh(stripGeo, stripMat);
   stripMesh.name = 'earthquake_telegraph_strip';
-  stripMesh.position.y = 0.08;
+  stripMesh.position.set(0, 0.04, length / 2);
+  stripMesh.castShadow = false;
+  stripMesh.receiveShadow = false;
   group.add(stripMesh);
 
   const spikesGroup = new THREE.Group();
@@ -17140,15 +17299,22 @@ export function buildEarthquakeLineVisual(
     roughness: 0.9,
     flatShading: true,
   });
-  const spikeGeo = new THREE.ConeGeometry(0.42, 1.4, 5);
-  for (let s = 1; s <= 7; s++) {
-    const spike = new THREE.Mesh(spikeGeo, rockMat);
-    spike.position.set(
-      (s % 2 === 0 ? 1 : -1) * 0.35,
-      0.7,
-      (s / 7) * Math.max(1.5, length - 0.8)
-    );
-    spikesGroup.add(spike);
+  const spikeGeo = new THREE.ConeGeometry(0.28, 1.35, 5);
+  const sideOffset = stripWidth * 0.32;
+  const innerOffset = stripWidth * 0.18;
+  let rowIdx = 0;
+  for (let z = 0.6; z <= length - 0.3; z += 0.9, rowIdx++) {
+    const offsets =
+      rowIdx % 2 === 0 ? [-sideOffset, 0, sideOffset] : [-innerOffset, innerOffset];
+    for (let j = 0; j < offsets.length; j++) {
+      const spike = new THREE.Mesh(spikeGeo, rockMat);
+      const scaleY = offsets[j] === 0 ? 1.12 : 0.92;
+      spike.scale.set(1, scaleY, 1);
+      spike.position.set(offsets[j], 0.675 * scaleY, z);
+      spike.castShadow = false;
+      spike.receiveShadow = false;
+      spikesGroup.add(spike);
+    }
   }
   group.add(spikesGroup);
 
