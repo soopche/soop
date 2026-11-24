@@ -172,6 +172,8 @@ import { audioEngine } from './audio';
 const _v1 = new THREE.Vector3();
 const _v2 = new THREE.Vector3();
 const _v3 = new THREE.Vector3();
+const _v4 = new THREE.Vector3();
+const _m4 = new THREE.Matrix4();
 const _forward = new THREE.Vector3();
 const _right = new THREE.Vector3();
 const _dummyObj = new THREE.Object3D();
@@ -380,6 +382,16 @@ export interface WorldCallbacks {
     reset: boolean;
   }) => void;
   onMultiplayerWorldEvent?: (payload: SharedWorldEventPayload) => void;
+  getReagentInventory?: () => Record<ReagentId, number>;
+  onConsumeReagent?: (reagentId: ReagentId, amount: number) => boolean;
+  onMultiplayerLootDrop?: (payload: {
+    syncId: string;
+    reagentId: ReagentId;
+    amount: number;
+    x: number;
+    z: number;
+  }) => void;
+  onMultiplayerLootPickup?: (payload: { syncId: string }) => void;
 }
 
 export interface SharedWorldEventPayload {
@@ -694,10 +706,50 @@ interface HarvestNode {
 
 interface LootDrop {
   id: string;
+  syncId?: string;
+  localPickupLockSec?: number;
   reagentId: ReagentId;
+  amount: number;
+  visualKind: LootVisualKind;
   mesh: THREE.Group;
   position: THREE.Vector3;
+  groundY: number;
+  hoverPhase: number;
   age: number;
+}
+
+interface AmbientCritterActor {
+  id: string;
+  kind: 'bird' | 'scarab';
+  mesh: THREE.Group;
+  position: THREE.Vector3;
+  alive: boolean;
+  respawnTimer: number;
+  animPhase: number;
+  speed: number;
+  // Bird patrol zone (14m x 14m square)
+  zoneCenterX: number;
+  zoneCenterZ: number;
+  zoneHalfSpan: number;
+  targetPos: THREE.Vector3;
+  yaw: number;
+  bankAngle: number;
+  leftWingPivot?: THREE.Group;
+  rightWingPivot?: THREE.Group;
+  // Scarab wall mount & crawling bounds
+  wallNormal: THREE.Vector3;
+  wallTangent: THREE.Vector3;
+  wallOrigin: THREE.Vector3;
+  wallMinU: number;
+  wallMaxU: number;
+  wallMinY: number;
+  wallMaxY: number;
+  uPos: number;
+  yPos: number;
+  velU: number;
+  velY: number;
+  dirChangeTimer: number;
+  legPivots?: THREE.Group[];
 }
 
 export interface FloorTrapActor {
@@ -966,6 +1018,14 @@ export class ArcaneWorldEngine {
   private projectiles: SpellProjectile[] = [];
   private harvestNodes: HarvestNode[] = [];
   private lootDrops: LootDrop[] = [];
+  private lootAssetCache: LootAssetCache | null = null;
+  private ambientCritters: AmbientCritterActor[] = [];
+  private critterAssetCache: CritterAssetCache | null = null;
+  private skyGroup: THREE.Group | null = null;
+  private celestialAnchor: THREE.Group | null = null;
+  private driftingClouds: Array<{ mesh: THREE.Group; speed: number; minX: number; maxX: number }> = [];
+  private cloudSharedGeo: THREE.DodecahedronGeometry | null = null;
+  private cloudSharedMat: THREE.MeshBasicMaterial | null = null;
   public floorTraps: FloorTrapActor[] = [];
   public laserTraps: LaserBeamTrapActor[] = [];
   public spikeTrapZones: SpikeTrapZoneActor[] = [];
@@ -1021,7 +1081,7 @@ export class ArcaneWorldEngine {
   private particleScale = new Float32Array(160);
 
   private lastCastBanner: HudSnapshot['lastCastBanner'] = null;
-  private clock = new THREE.Clock();
+  private lastTickTimeMs = 0;
 
   constructor(container: HTMLElement, callbacks: WorldCallbacks, initialMapMode: GameMapMode = 'labyrinth') {
     this.container = container;
@@ -1049,7 +1109,10 @@ export class ArcaneWorldEngine {
       this.renderer.compile(this.scene, this.camera);
     }
 
-    this.clock.start();
+    this.lastTickTimeMs = performance.now();
+    if (typeof window !== 'undefined') {
+      (window as unknown as { __arcaneEngine?: ArcaneWorldEngine }).__arcaneEngine = this;
+    }
     this.tick();
   }
 
@@ -1129,6 +1192,10 @@ export class ArcaneWorldEngine {
       this.scene.add(torchLight);
       this.torchLightPool.push(torchLight);
     }
+
+    // Pre-create & cache super-low-poly loot & ambient critter geometries and materials once for maximum FPS
+    this.lootAssetCache = createLootAssetCache();
+    this.critterAssetCache = createCritterAssetCache();
   }
 
   public setSimplifiedGraphics(enabled: boolean) {
@@ -1150,51 +1217,235 @@ export class ArcaneWorldEngine {
     this.radarEnabled = enabled;
   }
 
+  private isCurrentDayStage(): boolean {
+    if (this.mapMode === 'arena') return true;
+    return isDaytimeStage(this.labyrinthStage);
+  }
+
   private applyAtmosphereForMapMode() {
+    const isDayStage = this.isCurrentDayStage();
     const isLab = this.mapMode === 'labyrinth';
-    const toneHex = isLab ? 0x12192e : 0x0d1326;
+    const skyHex = isDayStage ? 0x87bce6 : 0x070b1a;
+    const fogHex = isDayStage ? 0x9cc7e8 : 0x070b1a;
 
     if (this.scene.background instanceof THREE.Color) {
-      this.scene.background.setHex(toneHex);
+      this.scene.background.setHex(skyHex);
     } else {
-      this.scene.background = new THREE.Color(toneHex);
+      this.scene.background = new THREE.Color(skyHex);
     }
 
-    const fogDensity = isLab
+    const fogDensity = isDayStage
+      ? this.graphicsQuality === 'ultralow'
+        ? 0.018
+        : this.graphicsQuality === 'medium'
+        ? 0.0095
+        : 0.0055
+      : isLab
       ? this.graphicsQuality === 'high'
         ? 0.009
         : 0.014
       : this.graphicsQuality === 'ultralow'
-      ? 0.036
-      : this.graphicsQuality === 'medium'
-      ? 0.022
-      : 0.015;
+      ? 0.032
+      : 0.016;
 
     if (this.scene.fog instanceof THREE.FogExp2) {
-      this.scene.fog.color.setHex(toneHex);
+      this.scene.fog.color.setHex(fogHex);
       this.scene.fog.density = fogDensity;
     } else {
-      this.scene.fog = new THREE.FogExp2(toneHex, fogDensity);
+      this.scene.fog = new THREE.FogExp2(fogHex, fogDensity);
     }
 
-    this.scene.environmentIntensity = isLab ? 0.65 : 1.0;
+    this.scene.environmentIntensity = isDayStage ? 0.75 : 0.65;
 
     if (this.hemiLightRef) {
-      if (isLab) {
+      if (isDayStage) {
+        this.hemiLightRef.color.setHex(0xdbeafe);
+        this.hemiLightRef.groundColor.setHex(0x5c5346);
+        this.hemiLightRef.intensity = 0.85;
+      } else {
         this.hemiLightRef.color.setHex(0x6482b8);
         this.hemiLightRef.groundColor.setHex(0x221c18);
         this.hemiLightRef.intensity = 0.78;
-      } else {
-        this.hemiLightRef.color.setHex(0x6c92d6);
-        this.hemiLightRef.groundColor.setHex(0x261e18);
-        this.hemiLightRef.intensity = 0.9;
       }
     }
     if (this.keyLightRef) {
-      this.keyLightRef.intensity = isLab ? 1.15 : 1.65;
+      if (isDayStage) {
+        this.keyLightRef.color.setHex(0xfff2d6);
+        this.keyLightRef.intensity = 0.85;
+      } else {
+        this.keyLightRef.color.setHex(0xffe2b0);
+        this.keyLightRef.intensity = 1.15;
+      }
     }
     if (this.rimLightRef) {
-      this.rimLightRef.intensity = 0.55;
+      this.rimLightRef.color.setHex(isDayStage ? 0x93c5fd : 0x38bdf8);
+      this.rimLightRef.intensity = isDayStage ? 0.35 : 0.55;
+    }
+
+    if (isDayStage) {
+      for (const tl of this.torchLightPool) {
+        tl.intensity = 0;
+      }
+    }
+  }
+
+  private rebuildSkyEnvironment() {
+    if (this.skyGroup) {
+      this.scene.remove(this.skyGroup);
+      this.disposeHierarchy(this.skyGroup);
+      this.skyGroup = null;
+    }
+    this.celestialAnchor = null;
+    this.driftingClouds = [];
+
+    const skyGroup = new THREE.Group();
+    const celestialAnchor = new THREE.Group();
+    skyGroup.add(celestialAnchor);
+
+    const isDayStage = this.isCurrentDayStage();
+
+    if (isDayStage) {
+      // Unlit low-poly Sun high in the sky (y = 65) + soft halo ring, castShadow = false
+      const sunGeo = new THREE.IcosahedronGeometry(6.5, 1);
+      const sunMat = new THREE.MeshBasicMaterial({ color: 0xfff0b8, fog: false });
+      const sunMesh = new THREE.Mesh(sunGeo, sunMat);
+      sunMesh.position.set(42, 65, -52);
+      sunMesh.castShadow = false;
+      sunMesh.receiveShadow = false;
+
+      const haloGeo = new THREE.RingGeometry(7.6, 11.4, 24);
+      const haloMat = new THREE.MeshBasicMaterial({
+        color: 0xfff4c2,
+        transparent: true,
+        opacity: 0.24,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+        fog: false,
+      });
+      const haloMesh = new THREE.Mesh(haloGeo, haloMat);
+      haloMesh.position.copy(sunMesh.position);
+      haloMesh.lookAt(0, 1.7, 0);
+      haloMesh.castShadow = false;
+      haloMesh.receiveShadow = false;
+
+      celestialAnchor.add(sunMesh, haloMesh);
+
+      // 11 ultra-low-poly drifting clouds reusing ONE cached geometry and ONE MeshBasicMaterial
+      if (!this.cloudSharedGeo) {
+        this.cloudSharedGeo = new THREE.DodecahedronGeometry(3.2, 0);
+      }
+      if (!this.cloudSharedMat) {
+        this.cloudSharedMat = new THREE.MeshBasicMaterial({
+          color: 0xf8fafc,
+          transparent: true,
+          opacity: 0.82,
+        });
+      }
+
+      const halfW = this.mapMode === 'labyrinth' ? Math.max(48, this.labyrinthHalfWidth + 28) : 78;
+      const halfL = this.mapMode === 'labyrinth' ? Math.max(60, this.labyrinthHalfLength + 24) : 78;
+      const cloudCount = 11;
+      for (let i = 0; i < cloudCount; i++) {
+        const cloud = new THREE.Group();
+        const puffs = [
+          { x: 0, y: 0, z: 0, sx: 1.55, sy: 0.62, sz: 1.05 },
+          { x: -2.9, y: -0.35, z: 0.4, sx: 1.05, sy: 0.5, sz: 0.85 },
+          { x: 3.1, y: -0.25, z: -0.35, sx: 1.15, sy: 0.52, sz: 0.9 },
+        ];
+        for (const pf of puffs) {
+          const m = new THREE.Mesh(this.cloudSharedGeo, this.cloudSharedMat);
+          m.position.set(pf.x, pf.y, pf.z);
+          m.scale.set(pf.sx, pf.sy, pf.sz);
+          m.castShadow = false;
+          m.receiveShadow = false;
+          m.userData.sharedSkyAsset = true;
+          cloud.add(m);
+        }
+        const fracX = (i + 0.5) / cloudCount;
+        const fracZ = ((i * 37) % 100) / 100;
+        const cx = -halfW + fracX * halfW * 2;
+        const cy = 32 + (i % 5) * 2.4;
+        const cz = -halfL + fracZ * halfL * 2;
+        cloud.position.set(cx, cy, cz);
+        cloud.rotation.y = (i * 0.7) % (Math.PI * 2);
+        skyGroup.add(cloud);
+        this.driftingClouds.push({
+          mesh: cloud,
+          speed: 1.05 + (i % 4) * 0.32,
+          minX: -halfW,
+          maxX: halfW,
+        });
+      }
+    } else {
+      // Night Mode (Levels 3+): 1 single draw call star dome (~200 vertices, upper hemisphere r = 125, y = 18..110)
+      const starCount = 200;
+      const starPositions = new Float32Array(starCount * 3);
+      const radius = 125;
+      for (let i = 0; i < starCount; i++) {
+        const y = 18 + ((i * 73 + 19) % 920) / 10; // 18..110
+        const clampedY = Math.min(radius - 2, y);
+        const ringR = Math.sqrt(Math.max(1, radius * radius - clampedY * clampedY));
+        const theta = i * 2.399963229728653; // golden-angle distribution
+        starPositions[i * 3] = Math.cos(theta) * ringR;
+        starPositions[i * 3 + 1] = clampedY;
+        starPositions[i * 3 + 2] = Math.sin(theta) * ringR;
+      }
+      const starsGeo = new THREE.BufferGeometry();
+      starsGeo.setAttribute('position', new THREE.BufferAttribute(starPositions, 3));
+      const starsMat = new THREE.PointsMaterial({
+        color: 0xe2e8f0,
+        size: 1.1,
+        sizeAttenuation: true,
+        fog: false,
+      });
+      const starsPoints = new THREE.Points(starsGeo, starsMat);
+      starsPoints.frustumCulled = false;
+
+      // Unlit low-poly Moon high in the night sky (y = 62) + translucent glow ring (opacity 0.2, fog: false)
+      const moonGeo = new THREE.IcosahedronGeometry(5.5, 1);
+      const moonMat = new THREE.MeshBasicMaterial({ color: 0xdbeafe, fog: false });
+      const moonMesh = new THREE.Mesh(moonGeo, moonMat);
+      moonMesh.position.set(-38, 62, -56);
+      moonMesh.castShadow = false;
+      moonMesh.receiveShadow = false;
+
+      const moonGlowGeo = new THREE.RingGeometry(6.5, 9.8, 24);
+      const moonGlowMat = new THREE.MeshBasicMaterial({
+        color: 0xbfdbfe,
+        transparent: true,
+        opacity: 0.2,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+        fog: false,
+      });
+      const moonGlow = new THREE.Mesh(moonGlowGeo, moonGlowMat);
+      moonGlow.position.copy(moonMesh.position);
+      moonGlow.lookAt(0, 1.7, 0);
+      moonGlow.castShadow = false;
+      moonGlow.receiveShadow = false;
+
+      celestialAnchor.add(starsPoints, moonMesh, moonGlow);
+    }
+
+    this.scene.add(skyGroup);
+    this.skyGroup = skyGroup;
+    this.celestialAnchor = celestialAnchor;
+    this.updateSkyEnvironment(0);
+  }
+
+  private updateSkyEnvironment(dt: number) {
+    if (this.celestialAnchor) {
+      const refX = this.mode === 'title' ? this.camera.position.x : this.playerPos.x;
+      const refZ = this.mode === 'title' ? this.camera.position.z : this.playerPos.z;
+      this.celestialAnchor.position.set(refX, 0, refZ);
+    }
+    if (dt > 0 && this.driftingClouds.length > 0) {
+      for (const c of this.driftingClouds) {
+        c.mesh.position.x += c.speed * dt;
+        if (c.mesh.position.x > c.maxX) {
+          c.mesh.position.x = c.minX;
+        }
+      }
     }
   }
 
@@ -1346,8 +1597,15 @@ export class ArcaneWorldEngine {
 
   private disposeHierarchy(obj: THREE.Object3D) {
     obj.traverse((child) => {
-      if (child instanceof THREE.Mesh || child instanceof THREE.Sprite) {
-        if (child instanceof THREE.Mesh && child.geometry) {
+      if (
+        child.userData?.sharedLootAsset ||
+        child.userData?.sharedSkyAsset ||
+        child.userData?.sharedCritterAsset
+      ) {
+        return;
+      }
+      if (child instanceof THREE.Mesh || child instanceof THREE.Sprite || child instanceof THREE.Points) {
+        if ((child instanceof THREE.Mesh || child instanceof THREE.Points) && child.geometry) {
           child.geometry.dispose();
         }
         const rawMat = child.material;
@@ -1413,6 +1671,13 @@ export class ArcaneWorldEngine {
     this.rollingBoulders = [];
     this.harvestNodes = [];
     this.lootDrops = [];
+    this.ambientCritters = [];
+    if (!this.lootAssetCache) {
+      this.lootAssetCache = createLootAssetCache();
+    }
+    if (!this.critterAssetCache) {
+      this.critterAssetCache = createCritterAssetCache();
+    }
     this.floorTraps = [];
     this.laserTraps = [];
     this.spikeTrapZones = [];
@@ -1476,7 +1741,9 @@ export class ArcaneWorldEngine {
       this.yaw = stage === 0 ? 0 : -Math.PI / 2;
       this.spawnLabyrinthEntities(savedPetState);
     }
+    this.rebuildSkyEnvironment();
     this.applyAtmosphereForMapMode();
+    this.spawnAmbientCritters();
     this.pushHudSnapshot();
   }
 
@@ -1708,28 +1975,32 @@ export class ArcaneWorldEngine {
           mat4.compose(posVec, quat, scaleVec);
           capMatrices.push(mat4.clone());
 
-          // Add wall torch on alternating pillars away from spawn/goal
-          const distGoal = Math.hypot(px - this.labyrinthGoalPos.x, pz - this.labyrinthGoalPos.z);
-          const distStart = Math.hypot(px - this.labyrinthStartX, pz - this.labyrinthStartZ);
-          const shouldPlaceTorch =
-            distGoal > 6.5 && distStart > 4.5 && (isOuterWall ? s % 2 === 1 : s % 2 === 0 || segCount <= 1);
-          if (shouldPlaceTorch) {
-            const tx = px + nx * 0.52;
-            const tz = pz + nz * 0.52;
-            posVec.set(tx, 2.95, tz);
-            mat4.compose(posVec, quat, scaleVec);
-            sconceMatrices.push(mat4.clone());
+          // Add wall torch ONLY on Night Stages (Levels 3+); remove all torches on Day Stages (Levels 0, 1, 2)
+          if (!isDaytimeStage(this.labyrinthStage)) {
+            const distGoal = Math.hypot(px - this.labyrinthGoalPos.x, pz - this.labyrinthGoalPos.z);
+            const distStart = Math.hypot(px - this.labyrinthStartX, pz - this.labyrinthStartZ);
+            const shouldPlaceTorch =
+              distGoal > 6.5 &&
+              distStart > 4.5 &&
+              (isOuterWall ? s % 2 === 1 : s % 2 === 0 || segCount <= 1);
+            if (shouldPlaceTorch) {
+              const tx = px + nx * 0.52;
+              const tz = pz + nz * 0.52;
+              posVec.set(tx, 2.95, tz);
+              mat4.compose(posVec, quat, scaleVec);
+              sconceMatrices.push(mat4.clone());
 
-            posVec.set(tx, 3.42, tz);
-            mat4.compose(posVec, quat, scaleVec);
-            flameMatrices.push(mat4.clone());
+              posVec.set(tx, 3.42, tz);
+              mat4.compose(posVec, quat, scaleVec);
+              flameMatrices.push(mat4.clone());
 
-            this.labyrinthTorchPositions.push({
-              x: tx + nx * 1.15,
-              y: 2.55,
-              z: tz + nz * 1.15,
-              phase: this.labyrinthTorchPositions.length * 1.17,
-            });
+              this.labyrinthTorchPositions.push({
+                x: tx + nx * 1.15,
+                y: 2.55,
+                z: tz + nz * 1.15,
+                phase: this.labyrinthTorchPositions.length * 1.17,
+              });
+            }
           }
         }
       }
@@ -3016,6 +3287,24 @@ export class ArcaneWorldEngine {
             enemy.burnTimer = Math.max(enemy.burnTimer, 3.0);
           }
           this.damageEnemy(enemy, dmg, knock, 0x38bdf8, false, 'arcane_sword');
+          hitCount++;
+        }
+      }
+    }
+
+    // Check Ambient Huntable Critters in melee range (1 hit kill, never blocks combat or portal)
+    for (const critter of this.ambientCritters) {
+      if (!critter.alive) continue;
+      const dx = critter.position.x - this.playerPos.x;
+      const dz = critter.position.z - this.playerPos.z;
+      const dist = Math.hypot(dx, dz);
+      const dy = Math.abs(critter.position.y - this.camera.position.y);
+      if (dist <= ARCANE_SWORD_RANGE + 0.6 && dy <= 2.6) {
+        const toCritter = _v3.set(dx, 0, dz);
+        if (toCritter.lengthSq() > 0.0001) toCritter.normalize();
+        const dot = toCritter.dot(flatFwd);
+        if (dot >= 0.2 || dist <= 2.4) {
+          this.killAmbientCritter(critter);
           hitCount++;
         }
       }
@@ -11021,17 +11310,7 @@ export class ArcaneWorldEngine {
       }
     }
 
-    // 2. Check nearby loot drops
-    for (let i = this.lootDrops.length - 1; i >= 0; i--) {
-      const drop = this.lootDrops[i];
-      if (drop.position.distanceTo(this.playerPos) < 4.5) {
-        this.worldContentGroup.remove(drop.mesh);
-        this.lootDrops.splice(i, 1);
-        audioEngine.playPickupChime();
-        this.callbacks.onLootCollected(drop.reagentId, 1, `Добыча: ${REAGENTS[drop.reagentId].name}`);
-        return true;
-      }
-    }
+    // 2. Dropped loot uses seamless automatic walk-over collection (< 1.45m) with zero buttons.
 
     // 3. Check nearby harvestable trees & herbs (Disappear on harvest and respawn on the same spot after 60 seconds!)
     for (const node of this.harvestNodes) {
@@ -11308,39 +11587,584 @@ export class ArcaneWorldEngine {
     }
   }
 
-  private spawnLootDrop(pos: THREE.Vector3, reagentId: ReagentId) {
+  public spawnLootAt(
+    pos: THREE.Vector3,
+    itemId: string,
+    reagentId: ReagentId,
+    amount = 1,
+    sourceArchetype?: string,
+    opts?: {
+      syncId?: string;
+      localPickupLockSec?: number;
+      groundYOverride?: number;
+    }
+  ) {
+    if (!this.lootAssetCache) {
+      this.lootAssetCache = createLootAssetCache();
+    }
     const groundPos = pos.clone();
     groundPos.y = 0;
 
-    const group = new THREE.Group();
-    group.position.copy(groundPos);
-    group.position.y = 0.45;
+    const visualKind = resolveLootVisualKind(itemId, sourceArchetype);
+    const visualCfg = getLootVisualConfig(visualKind);
+    const groundY =
+      typeof opts?.groundYOverride === 'number' ? opts.groundYOverride : visualCfg.groundY;
+    const fallbackColorHex = REAGENTS[reagentId]?.color ?? '#f59e0b';
+    const group = buildLowPolyLootMesh(this.lootAssetCache, visualKind, fallbackColorHex);
+    group.scale.setScalar(visualCfg.scale);
+    group.rotation.y = Math.random() * Math.PI * 2;
+    group.position.set(groundPos.x, groundY, groundPos.z);
 
-    const col = new THREE.Color(REAGENTS[reagentId].color);
-    const orb = new THREE.Mesh(
-      new THREE.OctahedronGeometry(0.32, 0),
-      new THREE.MeshStandardMaterial({
-        color: col,
-        emissive: col,
-        emissiveIntensity: 1.2,
-        roughness: 0.2,
-      })
-    );
-    const ring = new THREE.Mesh(
-      new THREE.TorusGeometry(0.45, 0.03, 8, 16),
-      new THREE.MeshBasicMaterial({ color: col })
-    );
-    ring.rotation.x = Math.PI / 2;
-    group.add(orb, ring);
     this.worldContentGroup.add(group);
 
     this.lootDrops.push({
       id: `loot_${Date.now()}_${Math.random()}`,
+      syncId: opts?.syncId,
+      localPickupLockSec: opts?.localPickupLockSec ?? 0,
       reagentId,
+      amount: Math.max(1, Math.round(amount)),
+      visualKind,
       mesh: group,
       position: groundPos,
+      groundY,
+      hoverPhase: Math.random() * Math.PI * 2,
       age: 0,
     });
+  }
+
+  private spawnLootDrop(pos: THREE.Vector3, reagentId: ReagentId, sourceArchetype?: string) {
+    this.spawnLootAt(pos, reagentId, reagentId, 1, sourceArchetype);
+  }
+
+  /**
+   * Drops a reagent from the player's inventory onto the walkable floor 2.4m ahead along camera XZ look direction,
+   * safely stepping against walls so it never clips inside geometry, with a 2.5s anti-self-pickup lock and co-op sync.
+   */
+  public dropReagentToGround(reagentId: ReagentId, amount = 1): boolean {
+    const qty = Math.max(1, Math.round(amount));
+    if (this.callbacks.getReagentInventory) {
+      const inv = this.callbacks.getReagentInventory();
+      if ((inv[reagentId] || 0) < qty) {
+        return false;
+      }
+    }
+    if (this.callbacks.onConsumeReagent) {
+      const consumed = this.callbacks.onConsumeReagent(reagentId, qty);
+      if (!consumed) {
+        return false;
+      }
+    }
+
+    // Horizontal camera look direction projected onto XZ and normalized
+    _v1.set(0, 0, -1).applyQuaternion(this.camera.quaternion);
+    _v1.y = 0;
+    if (_v1.lengthSq() < 0.0001) {
+      _v1.set(-Math.sin(this.yaw), 0, -Math.cos(this.yaw));
+    }
+    _v1.normalize();
+
+    const walls = this.mapMode === 'labyrinth' ? this.getActiveLabyrinthWalls() : [];
+    const safeDrop = computeSafeGroundDropPosition(
+      this.playerPos.x,
+      this.playerPos.z,
+      _v1.x,
+      _v1.z,
+      walls,
+      this.mapMode === 'arena' ? 22.5 : undefined
+    );
+
+    const dropVec = _v2.set(safeDrop.x, 0, safeDrop.z);
+    if (this.mapMode === 'labyrinth') {
+      this.resolveLabyrinthCollisions(dropVec, DROP_WALL_BUFFER_M);
+    }
+
+    const syncId = `drop_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    this.spawnLootAt(dropVec, reagentId, reagentId, qty, undefined, {
+      syncId,
+      localPickupLockSec: DROP_LOCAL_PICKUP_LOCK_SEC,
+      groundYOverride: DROP_FLOOR_Y,
+    });
+    this.spawnParticles(
+      _v3.set(dropVec.x, DROP_FLOOR_Y + 0.16, dropVec.z),
+      0xfbbf24,
+      8,
+      2.2
+    );
+    audioEngine.playItemDropSound();
+    this.pushHudSnapshot();
+    this.callbacks.onMultiplayerLootDrop?.({
+      syncId,
+      reagentId,
+      amount: qty,
+      x: Number(dropVec.x.toFixed(2)),
+      z: Number(dropVec.z.toFixed(2)),
+    });
+    return true;
+  }
+
+  /**
+   * Spawns a remote ally's dropped reagent using the cached low-poly model (deduplicated by syncId, immediate pickup).
+   */
+  public spawnRemoteDroppedLoot(payload: {
+    syncId: string;
+    reagentId: ReagentId;
+    amount: number;
+    x: number;
+    z: number;
+    dropperId?: string;
+  }) {
+    if (!payload || !payload.syncId) return;
+    if (this.lootDrops.some((d) => d.syncId === payload.syncId)) {
+      return;
+    }
+    const dropVec = _v1.set(payload.x, 0, payload.z);
+    if (this.mapMode === 'labyrinth') {
+      this.resolveLabyrinthCollisions(dropVec, 0.35);
+    }
+    this.spawnLootAt(
+      dropVec,
+      payload.reagentId,
+      payload.reagentId,
+      Math.max(1, Math.round(payload.amount || 1)),
+      undefined,
+      {
+        syncId: payload.syncId,
+        localPickupLockSec: 0,
+        groundYOverride: DROP_FLOOR_Y,
+      }
+    );
+    this.spawnParticles(
+      _v2.set(dropVec.x, DROP_FLOOR_Y + 0.18, dropVec.z),
+      0x38bdf8,
+      8,
+      2.0
+    );
+  }
+
+  /**
+   * Removes a synced ground loot item cleanly when another player picks it up (preserving shared cached GPU buffers).
+   */
+  public removeLootBySyncId(syncId: string): boolean {
+    if (!syncId) return false;
+    const idx = this.lootDrops.findIndex((d) => d.syncId === syncId);
+    if (idx === -1) return false;
+    const [removed] = this.lootDrops.splice(idx, 1);
+    this.worldContentGroup.remove(removed.mesh);
+    return true;
+  }
+
+  private harvestLoot(index: number) {
+    const drop = this.lootDrops[index];
+    if (!drop) return;
+    this.worldContentGroup.remove(drop.mesh);
+    this.lootDrops.splice(index, 1);
+    if (drop.syncId) {
+      this.callbacks.onMultiplayerLootPickup?.({ syncId: drop.syncId });
+    }
+    this.spawnParticles(
+      _v1.set(drop.position.x, drop.groundY + 0.22, drop.position.z),
+      0xfbbf24,
+      12,
+      3.2
+    );
+    audioEngine.playPickupChime();
+    const label = REAGENTS[drop.reagentId]?.name ?? drop.reagentId;
+    this.callbacks.onLootCollected(drop.reagentId, drop.amount, `Подобран лут: ${label}`);
+  }
+
+  private spawnAmbientCritters() {
+    this.ambientCritters = [];
+    if (!this.critterAssetCache) {
+      this.critterAssetCache = createCritterAssetCache();
+    }
+    const isDayStage = this.isCurrentDayStage();
+
+    if (isDayStage) {
+      // Daytime Flying Birds (ONLY on Day Levels 0, 1, 2 & Arena — exactly 3 spawn zones per map)
+      const zoneCenters: Array<{ x: number; z: number; halfSpan: number }> = [];
+      if (this.mapMode === 'arena') {
+        zoneCenters.push(
+          { x: -12, z: -6, halfSpan: 7.0 },
+          { x: 14, z: -2, halfSpan: 7.0 },
+          { x: 0, z: -18, halfSpan: 7.0 }
+        );
+      } else if (this.labyrinthStage === 0) {
+        // Stage 0 training room: 3 compact aerial zones inside the room
+        zoneCenters.push(
+          { x: -4.5, z: 3.0, halfSpan: 4.2 },
+          { x: 4.5, z: -1.5, halfSpan: 4.2 },
+          { x: 0.0, z: -6.5, halfSpan: 4.2 }
+        );
+      } else {
+        // Stages 1 & 2: pick 3 well-spaced walkable open areas across the labyrinth
+        const candidates: Array<{ x: number; z: number }> = [];
+        const halfW = Math.max(12, this.labyrinthHalfWidth - 5);
+        const halfL = Math.max(20, this.labyrinthHalfLength - 8);
+        const zBands = [
+          this.labyrinthStartZ - (this.labyrinthStartZ - this.labyrinthGoalPos.z) * 0.22,
+          (this.labyrinthStartZ + this.labyrinthGoalPos.z) * 0.5,
+          this.labyrinthStartZ - (this.labyrinthStartZ - this.labyrinthGoalPos.z) * 0.78,
+        ];
+        for (let b = 0; b < zBands.length; b++) {
+          const targetZ = zBands[b];
+          let bestSpot: { x: number; z: number } | null = null;
+          for (let attempt = 0; attempt < 24; attempt++) {
+            const tx = ((attempt * 19 + b * 23) % Math.max(10, Math.floor(halfW * 1.6))) - halfW * 0.8;
+            const tz = Math.max(-halfL, Math.min(halfL, targetZ + ((attempt % 5) - 2) * 3.5));
+            const blocked = this.labyrinthWalls.some(
+              (w) =>
+                tx >= w.minX - 1.5 && tx <= w.maxX + 1.5 && tz >= w.minZ - 1.5 && tz <= w.maxZ + 1.5
+            );
+            if (!blocked) {
+              bestSpot = { x: tx, z: tz };
+              break;
+            }
+          }
+          candidates.push(bestSpot ?? { x: (b - 1) * 8, z: targetZ });
+        }
+        for (const c of candidates) {
+          zoneCenters.push({ x: c.x, z: c.z, halfSpan: 7.0 }); // 14m x 14m patrol square
+        }
+      }
+
+      for (let i = 0; i < AMBIENT_BIRD_ZONE_COUNT; i++) {
+        const zc = zoneCenters[i % zoneCenters.length];
+        const built = buildForestBirdMesh(this.critterAssetCache);
+        const startPos = new THREE.Vector3(
+          zc.x + (Math.random() - 0.5) * zc.halfSpan,
+          2.8 + Math.random() * 1.4,
+          zc.z + (Math.random() - 0.5) * zc.halfSpan
+        );
+        built.group.position.copy(startPos);
+        this.worldContentGroup.add(built.group);
+
+        this.ambientCritters.push({
+          id: `critter_bird_${i}`,
+          kind: 'bird',
+          mesh: built.group,
+          position: startPos.clone(),
+          alive: true,
+          respawnTimer: 0,
+          animPhase: i * 1.9,
+          speed: 6.4 + (i % 3) * 0.6,
+          zoneCenterX: zc.x,
+          zoneCenterZ: zc.z,
+          zoneHalfSpan: zc.halfSpan,
+          targetPos: new THREE.Vector3(
+            zc.x + (Math.random() * 2 - 1) * zc.halfSpan,
+            2.6 + Math.random() * 1.8,
+            zc.z + (Math.random() * 2 - 1) * zc.halfSpan
+          ),
+          yaw: Math.random() * Math.PI * 2,
+          bankAngle: 0,
+          leftWingPivot: built.leftWingPivot,
+          rightWingPivot: built.rightWingPivot,
+          wallNormal: new THREE.Vector3(0, 0, 1),
+          wallTangent: new THREE.Vector3(1, 0, 0),
+          wallOrigin: new THREE.Vector3(),
+          wallMinU: 0,
+          wallMaxU: 0,
+          wallMinY: 0.7,
+          wallMaxY: 3.1,
+          uPos: 0,
+          yPos: 0,
+          velU: 0,
+          velY: 0,
+          dirChangeTimer: 1,
+        });
+      }
+      return;
+    }
+
+    // Nighttime Wall-Crawling Scarabs (ONLY on Night Levels 3+ — exactly 4 spawn zones per map)
+    const wallCandidates: Array<{
+      origin: THREE.Vector3;
+      normal: THREE.Vector3;
+      tangent: THREE.Vector3;
+      halfLen: number;
+    }> = [];
+
+    for (const w of this.labyrinthWalls) {
+      const width = w.maxX - w.minX;
+      const depth = w.maxZ - w.minZ;
+      const cx = (w.minX + w.maxX) * 0.5;
+      const cz = (w.minZ + w.maxZ) * 0.5;
+      const isHoriz = width >= depth;
+      const len = isHoriz ? width : depth;
+      if (len < 6.5) continue;
+
+      const sides: Array<{ nx: number; nz: number; ox: number; oz: number; tx: number; tz: number }> =
+        isHoriz
+          ? [
+              { nx: 0, nz: 1, ox: cx, oz: w.maxZ, tx: 1, tz: 0 },
+              { nx: 0, nz: -1, ox: cx, oz: w.minZ, tx: -1, tz: 0 },
+            ]
+          : [
+              { nx: 1, nz: 0, ox: w.maxX, oz: cz, tx: 0, tz: -1 },
+              { nx: -1, nz: 0, ox: w.minX, oz: cz, tx: 0, tz: 1 },
+            ];
+
+      for (const side of sides) {
+        const probeX = side.ox + side.nx * 2.0;
+        const probeZ = side.oz + side.nz * 2.0;
+        if (
+          Math.abs(probeX) > this.labyrinthHalfWidth - 1.2 ||
+          Math.abs(probeZ) > this.labyrinthHalfLength - 1.2
+        ) {
+          continue;
+        }
+        const corridorBlocked = this.labyrinthWalls.some(
+          (other) =>
+            other !== w &&
+            probeX >= other.minX - 0.9 &&
+            probeX <= other.maxX + 0.9 &&
+            probeZ >= other.minZ - 0.9 &&
+            probeZ <= other.maxZ + 0.9
+        );
+        if (!corridorBlocked) {
+          wallCandidates.push({
+            origin: new THREE.Vector3(side.ox, 0, side.oz),
+            normal: new THREE.Vector3(side.nx, 0, side.nz),
+            tangent: new THREE.Vector3(side.tx, 0, side.tz),
+            halfLen: Math.min(6.5, Math.max(2.0, len * 0.5 - 1.1)),
+          });
+        }
+      }
+    }
+
+    // Select 4 well-spaced wall faces across the corridor span
+    const chosenWalls: typeof wallCandidates = [];
+    if (wallCandidates.length > 0) {
+      wallCandidates.sort((a, b) => b.origin.z - a.origin.z);
+      for (let i = 0; i < AMBIENT_SCARAB_ZONE_COUNT; i++) {
+        const idx = Math.min(
+          wallCandidates.length - 1,
+          Math.floor(((i + 0.5) / AMBIENT_SCARAB_ZONE_COUNT) * wallCandidates.length)
+        );
+        chosenWalls.push(wallCandidates[idx]);
+      }
+    }
+
+    for (let i = 0; i < chosenWalls.length; i++) {
+      const wall = chosenWalls[i];
+      const built = buildDungeonScarabMesh(this.critterAssetCache);
+      const uPos = 0;
+      const yPos = 1.4 + (i % 3) * 0.55;
+      const startPos = wall.origin
+        .clone()
+        .addScaledVector(wall.tangent, uPos)
+        .addScaledVector(wall.normal, 0.08);
+      startPos.y = yPos;
+      built.group.position.copy(startPos);
+      this.worldContentGroup.add(built.group);
+
+      const crawlSpeed = 4.8 + (i % 4) * 0.4;
+      const angle = (i % 2 === 0 ? 0.35 : Math.PI - 0.35);
+      const critter: AmbientCritterActor = {
+        id: `critter_scarab_${i}`,
+        kind: 'scarab',
+        mesh: built.group,
+        position: startPos.clone(),
+        alive: true,
+        respawnTimer: 0,
+        animPhase: i * 1.4,
+        speed: crawlSpeed,
+        zoneCenterX: startPos.x,
+        zoneCenterZ: startPos.z,
+        zoneHalfSpan: wall.halfLen,
+        targetPos: startPos.clone(),
+        yaw: 0,
+        bankAngle: 0,
+        wallNormal: wall.normal.clone(),
+        wallTangent: wall.tangent.clone(),
+        wallOrigin: wall.origin.clone(),
+        wallMinU: -wall.halfLen,
+        wallMaxU: wall.halfLen,
+        wallMinY: 0.7,
+        wallMaxY: 3.1,
+        uPos,
+        yPos,
+        velU: Math.cos(angle) * crawlSpeed,
+        velY: Math.sin(angle) * crawlSpeed,
+        dirChangeTimer: 0.7 + i * 0.2,
+        legPivots: built.legPivots,
+      };
+      this.orientScarabOnWall(critter);
+      this.ambientCritters.push(critter);
+    }
+  }
+
+  private orientScarabOnWall(c: AmbientCritterActor) {
+    // Align local +Y along wallNormal (shell faces outward from wall) and local -Z along crawl velocity
+    const crawlDir = _v1
+      .set(0, 0, 0)
+      .addScaledVector(c.wallTangent, c.velU)
+      .setY(c.velY);
+    if (crawlDir.lengthSq() < 0.0001) {
+      crawlDir.copy(c.wallTangent);
+    } else {
+      crawlDir.normalize();
+    }
+    const up = _v2.copy(c.wallNormal).normalize();
+    const right = _v3.crossVectors(crawlDir, up).normalize();
+    const back = _v4.copy(crawlDir).negate();
+    _m4.makeBasis(right, up, back);
+    c.mesh.quaternion.setFromRotationMatrix(_m4);
+  }
+
+  private updateAmbientCritters(dt: number) {
+    for (const c of this.ambientCritters) {
+      if (!c.alive) {
+        c.respawnTimer -= dt;
+        if (c.respawnTimer <= 0) {
+          c.alive = true;
+          c.mesh.visible = true;
+          if (c.kind === 'bird') {
+            c.position.set(
+              c.zoneCenterX + (Math.random() * 2 - 1) * c.zoneHalfSpan * 0.6,
+              2.8 + Math.random() * 1.4,
+              c.zoneCenterZ + (Math.random() * 2 - 1) * c.zoneHalfSpan * 0.6
+            );
+            c.mesh.position.copy(c.position);
+          } else {
+            c.uPos = (Math.random() * 2 - 1) * Math.max(0.5, (c.wallMaxU - c.wallMinU) * 0.35);
+            c.yPos = c.wallMinY + Math.random() * (c.wallMaxY - c.wallMinY);
+            c.position
+              .copy(c.wallOrigin)
+              .addScaledVector(c.wallTangent, c.uPos)
+              .addScaledVector(c.wallNormal, 0.08);
+            c.position.y = c.yPos;
+            c.mesh.position.copy(c.position);
+            this.orientScarabOnWall(c);
+          }
+        }
+        continue;
+      }
+
+      c.animPhase += dt;
+
+      if (c.kind === 'bird') {
+        const toTarget = _v1.subVectors(c.targetPos, c.position);
+        const dist = toTarget.length();
+        if (dist < 1.35) {
+          c.targetPos.set(
+            c.zoneCenterX + (Math.random() * 2 - 1) * c.zoneHalfSpan,
+            2.6 + Math.random() * 1.8,
+            c.zoneCenterZ + (Math.random() * 2 - 1) * c.zoneHalfSpan
+          );
+        } else {
+          toTarget.divideScalar(dist);
+          const desiredYaw = Math.atan2(-toTarget.x, -toTarget.z);
+          let deltaYaw = desiredYaw - c.yaw;
+          while (deltaYaw > Math.PI) deltaYaw -= Math.PI * 2;
+          while (deltaYaw < -Math.PI) deltaYaw += Math.PI * 2;
+          const turnStep = THREE.MathUtils.clamp(deltaYaw, -4.6 * dt, 4.6 * dt);
+          c.yaw += turnStep;
+          const targetBank = THREE.MathUtils.clamp(-deltaYaw * 0.75, -0.58, 0.58);
+          c.bankAngle = THREE.MathUtils.lerp(c.bankAngle, targetBank, 1 - Math.exp(-8 * dt));
+
+          const fwdX = -Math.sin(c.yaw);
+          const fwdZ = -Math.cos(c.yaw);
+          c.position.x += fwdX * c.speed * dt;
+          c.position.z += fwdZ * c.speed * dt;
+          c.position.y = THREE.MathUtils.clamp(
+            c.position.y + toTarget.y * c.speed * 0.75 * dt,
+            2.6,
+            4.4
+          );
+
+          // Keep strictly inside patrol square
+          c.position.x = THREE.MathUtils.clamp(
+            c.position.x,
+            c.zoneCenterX - c.zoneHalfSpan,
+            c.zoneCenterX + c.zoneHalfSpan
+          );
+          c.position.z = THREE.MathUtils.clamp(
+            c.position.z,
+            c.zoneCenterZ - c.zoneHalfSpan,
+            c.zoneCenterZ + c.zoneHalfSpan
+          );
+
+          c.mesh.position.copy(c.position);
+          c.mesh.rotation.set(toTarget.y * 0.25, c.yaw, c.bankAngle);
+        }
+
+        // Rapid energetic wing flapping via Math.sin(t * 18)
+        const flap = Math.sin(c.animPhase * 18) * 0.78;
+        if (c.leftWingPivot) c.leftWingPivot.rotation.z = flap;
+        if (c.rightWingPivot) c.rightWingPivot.rotation.z = -flap;
+      } else {
+        // Wall-crawling scarab: brisk erratic movement along wall tangent & vertical bounds
+        c.dirChangeTimer -= dt;
+        if (c.dirChangeTimer <= 0) {
+          c.dirChangeTimer = 0.55 + Math.random() * 0.85;
+          const newAngle = Math.random() * Math.PI * 2;
+          c.velU = Math.cos(newAngle) * c.speed;
+          c.velY = Math.sin(newAngle) * c.speed * 0.85;
+        }
+        c.uPos += c.velU * dt;
+        c.yPos += c.velY * dt;
+
+        if (c.uPos < c.wallMinU) {
+          c.uPos = c.wallMinU;
+          c.velU = Math.abs(c.velU);
+        } else if (c.uPos > c.wallMaxU) {
+          c.uPos = c.wallMaxU;
+          c.velU = -Math.abs(c.velU);
+        }
+        if (c.yPos < c.wallMinY) {
+          c.yPos = c.wallMinY;
+          c.velY = Math.abs(c.velY);
+        } else if (c.yPos > c.wallMaxY) {
+          c.yPos = c.wallMaxY;
+          c.velY = -Math.abs(c.velY);
+        }
+
+        c.position
+          .copy(c.wallOrigin)
+          .addScaledVector(c.wallTangent, c.uPos)
+          .addScaledVector(c.wallNormal, 0.08);
+        c.position.y = c.yPos;
+        c.mesh.position.copy(c.position);
+        this.orientScarabOnWall(c);
+
+        if (c.legPivots) {
+          for (let li = 0; li < c.legPivots.length; li++) {
+            const phaseOffset = li % 2 === 0 ? 0 : Math.PI;
+            c.legPivots[li].rotation.y = Math.sin(c.animPhase * 22 + phaseOffset) * 0.36;
+          }
+        }
+      }
+    }
+  }
+
+  private killAmbientCritter(critter: AmbientCritterActor) {
+    if (!critter.alive) return;
+    critter.alive = false;
+    critter.mesh.visible = false;
+    critter.respawnTimer = AMBIENT_CRITTER_RESPAWN_SEC;
+
+    if (critter.kind === 'bird') {
+      this.spawnParticles(critter.position, 0x60a5fa, 12, 4.2);
+      this.spawnParticles(critter.position, 0x9a5b32, 8, 3.4);
+    } else {
+      this.spawnParticles(critter.position, 0x2dd4bf, 10, 3.8);
+      this.spawnParticles(critter.position, 0x362d54, 10, 3.2);
+    }
+    audioEngine.playHeavyImpact(false);
+
+    // Award small XP (+18 XP) + floating XP text
+    this.callbacks.onXpGain(AMBIENT_CRITTER_XP_REWARD);
+    this.spawnFloatingXpText(critter.position, AMBIENT_CRITTER_XP_REWARD);
+
+    // Drop 1x bird_meat or 1x scarab_meat onto walkable floor (scarab drop offset 0.75m along wall normal into corridor)
+    const dropPos = critter.position.clone();
+    if (critter.kind === 'scarab') {
+      dropPos.addScaledVector(critter.wallNormal, 0.75);
+    }
+    dropPos.y = 0;
+    const reagentId: ReagentId = critter.kind === 'bird' ? 'bird_meat' : 'scarab_meat';
+    this.spawnLootAt(dropPos, reagentId, reagentId, 1);
   }
 
   public applyRemoteWorldEvent(ev: SharedWorldEventPayload) {
@@ -12318,15 +13142,24 @@ export class ArcaneWorldEngine {
     for (let i = this.lootDrops.length - 1; i >= 0; i--) {
       const drop = this.lootDrops[i];
       drop.age += dt;
-      drop.mesh.rotation.y += dt * 2.4;
-      drop.mesh.position.y = 0.45 + Math.sin(drop.age * 4) * 0.12;
-      if (drop.position.distanceTo(this.playerPos) < 2.6) {
-        this.worldContentGroup.remove(drop.mesh);
-        this.lootDrops.splice(i, 1);
-        audioEngine.playPickupChime();
-        this.callbacks.onLootCollected(drop.reagentId, 1, `Подобран лут: ${REAGENTS[drop.reagentId].name}`);
+      drop.mesh.position.y =
+        drop.groundY + Math.sin(drop.age * 2.6 + drop.hoverPhase) * LOOT_HOVER_AMPLITUDE;
+      if (drop.localPickupLockSec && drop.localPickupLockSec > 0) {
+        drop.localPickupLockSec = Math.max(0, drop.localPickupLockSec - dt);
+        continue;
+      }
+      const distXZ = Math.hypot(
+        drop.position.x - this.playerPos.x,
+        drop.position.z - this.playerPos.z
+      );
+      if (distXZ < LOOT_WALKOVER_PICKUP_RADIUS) {
+        this.harvestLoot(i);
       }
     }
+
+    // 2a. Update drifting Day clouds, sky celestial anchor, and ambient huntable critters
+    this.updateSkyEnvironment(dt);
+    this.updateAmbientCritters(dt);
 
     // 2b. Update Explosive Floor Traps & Check if Player Stepped on One (-30 HP!)
     for (const trap of this.floorTraps) {
@@ -14302,6 +15135,25 @@ export class ArcaneWorldEngine {
         }
       }
 
+      // Check if player offensive projectile hits an ambient huntable critter (BEFORE wall check so wall-mounted scarabs register cleanly!)
+      if (proj.casterId === 'local' && proj.damage > 0 && this.ambientCritters.length > 0) {
+        let hitCritter = false;
+        for (const critter of this.ambientCritters) {
+          if (!critter.alive) continue;
+          const hitRadius =
+            critter.kind === 'bird' ? AMBIENT_BIRD_HIT_RADIUS : AMBIENT_SCARAB_HIT_RADIUS;
+          if (proj.position.distanceTo(critter.position) <= hitRadius) {
+            this.killAmbientCritter(critter);
+            hitCritter = true;
+            break;
+          }
+        }
+        if (hitCritter) {
+          this.removeAndDisposeProjectile(i);
+          continue;
+        }
+      }
+
       // Check if projectile hit any Labyrinth wall, closed Rune Gate, or player-built Wooden Wall!
       const activeWalls = this.getActiveLabyrinthWalls();
       if (
@@ -14840,7 +15692,7 @@ export class ArcaneWorldEngine {
         !isStage0Training &&
         (!isBasicResourceLoot || Math.random() < BASIC_RESOURCE_MOB_DROP_CHANCE)
       ) {
-        this.spawnLootDrop(enemy.position, enemy.lootId);
+        this.spawnLootDrop(enemy.position, enemy.lootId, enemy.archetype);
       }
       // Mutant Rats (`rat_swarmer`) also drop Raw Rat Meat (`rat_meat`) for cooking at the Campfire!
       if (enemy.archetype === 'rat_swarmer') {
@@ -15128,6 +15980,72 @@ export class ArcaneWorldEngine {
     slot.sprite.visible = true;
   }
 
+  private spawnFloatingXpText(worldPos: THREE.Vector3, xpAmount: number) {
+    let slot = this.floatingDamageNumbers.find((e) => !e.active);
+    if (!slot) {
+      if (this.floatingDamageNumbers.length < this.maxFloatingDamageNumbers) {
+        const canvas = document.createElement('canvas');
+        canvas.width = 160;
+        canvas.height = 72;
+        const ctx = canvas.getContext('2d')!;
+        const texture = new THREE.CanvasTexture(canvas);
+        texture.colorSpace = THREE.SRGBColorSpace;
+        const material = new THREE.SpriteMaterial({
+          map: texture,
+          transparent: true,
+          depthTest: false,
+          depthWrite: false,
+        });
+        const sprite = new THREE.Sprite(material);
+        sprite.renderOrder = 999;
+        sprite.visible = false;
+        this.scene.add(sprite);
+        slot = {
+          sprite,
+          canvas,
+          ctx,
+          texture,
+          material,
+          active: false,
+          age: 0,
+          maxAge: 0.95,
+          velocityY: 1.75,
+          baseScaleX: 2.05,
+          baseScaleY: 0.92,
+        };
+        this.floatingDamageNumbers.push(slot);
+      } else {
+        slot = this.floatingDamageNumbers.reduce((oldest, curr) =>
+          curr.age > oldest.age ? curr : oldest
+        );
+      }
+    }
+
+    const { ctx, canvas } = slot;
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    ctx.font = '800 32px "JetBrains Mono", monospace';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.lineWidth = 6;
+    ctx.strokeStyle = 'rgba(9, 8, 13, 0.92)';
+    const label = `+${Math.max(1, Math.round(xpAmount))} XP`;
+    ctx.strokeText(label, canvas.width / 2, canvas.height / 2);
+    ctx.fillStyle = '#fde047';
+    ctx.fillText(label, canvas.width / 2, canvas.height / 2);
+    slot.texture.needsUpdate = true;
+
+    slot.sprite.position.set(worldPos.x, worldPos.y + 0.35, worldPos.z);
+    slot.active = true;
+    slot.age = 0;
+    slot.maxAge = 0.95;
+    slot.velocityY = 1.75;
+    slot.baseScaleX = 2.05;
+    slot.baseScaleY = 0.92;
+    slot.material.opacity = 1;
+    slot.sprite.scale.set(slot.baseScaleX, slot.baseScaleY, 1);
+    slot.sprite.visible = true;
+  }
+
   private updateFloatingDamageNumbers(dt: number) {
     for (const entry of this.floatingDamageNumbers) {
       if (!entry.active) continue;
@@ -15151,6 +16069,7 @@ export class ArcaneWorldEngine {
     if (
       maxLights === 0 ||
       this.mapMode !== 'labyrinth' ||
+      this.isCurrentDayStage() ||
       this.labyrinthTorchPositions.length === 0
     ) {
       for (const tl of this.torchLightPool) {
@@ -15243,11 +16162,7 @@ export class ArcaneWorldEngine {
         }
       }
     }
-    for (const drop of this.lootDrops) {
-      if (drop.position.distanceTo(this.playerPos) < 4.2) {
-        return `[E] Подобрать: ${REAGENTS[drop.reagentId].name}`;
-      }
-    }
+    // Dropped loot items are vacuumed automatically on walk-over (< 1.45m) with zero interact overlay.
     for (const node of this.harvestNodes) {
       if (node.cooldown <= 0 && node.position.distanceTo(this.playerPos) < 4.5) {
         return `[E] Собрать: ${node.name} (${REAGENTS[node.reagentId].name})`;
@@ -15509,7 +16424,9 @@ export class ArcaneWorldEngine {
   private tick = () => {
     if (this.disposed) return;
 
-    const rawDt = this.clock.getDelta();
+    const nowMs = performance.now();
+    const rawDt = this.lastTickTimeMs > 0 ? Math.max(0, (nowMs - this.lastTickTimeMs) / 1000) : 0.016;
+    this.lastTickTimeMs = nowMs;
     const dt = Math.min(rawDt, 0.05);
 
     if (this.mode === 'title') {
@@ -15531,6 +16448,7 @@ export class ArcaneWorldEngine {
         this.camera.lookAt(0, 1.8, -4);
       }
       this.fpRig.visible = false;
+      this.updateSkyEnvironment(dt);
       this.updateLabyrinthTorchLights(dt);
     } else if (this.mode === 'playing') {
       this.fpRig.visible = true;
@@ -15673,6 +16591,32 @@ export class ArcaneWorldEngine {
       this.disposeHierarchy(entry.group);
     }
     this.remoteMeshes.clear();
+    if (this.skyGroup) {
+      this.scene.remove(this.skyGroup);
+      this.disposeHierarchy(this.skyGroup);
+      this.skyGroup = null;
+    }
+    this.celestialAnchor = null;
+    this.driftingClouds = [];
+    this.cloudSharedGeo?.dispose();
+    this.cloudSharedGeo = null;
+    this.cloudSharedMat?.dispose();
+    this.cloudSharedMat = null;
+    if (this.lootAssetCache) {
+      disposeLootAssetCache(this.lootAssetCache);
+      this.lootAssetCache = null;
+    }
+    if (this.critterAssetCache) {
+      disposeCritterAssetCache(this.critterAssetCache);
+      this.critterAssetCache = null;
+    }
+    this.ambientCritters = [];
+    if (
+      typeof window !== 'undefined' &&
+      (window as unknown as { __arcaneEngine?: ArcaneWorldEngine }).__arcaneEngine === this
+    ) {
+      delete (window as unknown as { __arcaneEngine?: ArcaneWorldEngine }).__arcaneEngine;
+    }
     this.renderer.dispose();
     if (this.renderer.domElement.parentNode) {
       this.renderer.domElement.parentNode.removeChild(this.renderer.domElement);
@@ -16266,5 +17210,1141 @@ export function computeRendererGraphicsConfig(
     imageRendering: 'pixelated',
   };
 }
+
+// ============================================================================
+// SUPER-LOW-POLY DROPPED LOOT GEOMETRY & MATERIAL CACHE (MAX FPS)
+// ============================================================================
+
+export type LootVisualKind =
+  | 'ancient_wood'
+  | 'mandrake_root'
+  | 'bone'
+  | 'ore'
+  | 'crystal_shards'
+  | 'wolf_fur'
+  | 'beast_claw'
+  | 'beast_meat'
+  | 'bird_meat'
+  | 'scarab_meat'
+  | 'potion_red'
+  | 'potion_blue'
+  | 'potion_green'
+  | 'gem';
+
+export const LOOT_WALKOVER_PICKUP_RADIUS = 1.45;
+export const LOOT_HOVER_AMPLITUDE = 0.04;
+export const DROP_TARGET_DISTANCE_M = 2.4;
+export const DROP_WALL_BUFFER_M = 0.55;
+export const DROP_FLOOR_Y = 0.12;
+export const DROP_LOCAL_PICKUP_LOCK_SEC = 2.5;
+
+/**
+ * Computes a wall-safe ground drop point along a horizontal look direction:
+ * Steps in 8 increments from 0.3m to 2.4m checking segmentHitsWall and wall AABBs,
+ * stops 0.55m in front of any encountered wall, resolves AABB overlap, and clamps y to 0.12.
+ */
+export function computeSafeGroundDropPosition(
+  originX: number,
+  originZ: number,
+  dirX: number,
+  dirZ: number,
+  walls: ReadonlyArray<{ minX: number; maxX: number; minZ: number; maxZ: number }>,
+  arenaRadiusLimit?: number
+): { x: number; y: number; z: number } {
+  const len = Math.hypot(dirX, dirZ);
+  const nx = len > 0.0001 ? dirX / len : 0;
+  const nz = len > 0.0001 ? dirZ / len : -1;
+
+  const steps = 8;
+  const stepDist = DROP_TARGET_DISTANCE_M / steps; // 0.3m per step up to 2.4m
+  let safeDist = 0;
+  let prevX = originX;
+  let prevZ = originZ;
+
+  const isInsideWall = (px: number, pz: number, pad: number): boolean => {
+    for (const w of walls) {
+      if (px > w.minX - pad && px < w.maxX + pad && pz > w.minZ - pad && pz < w.maxZ + pad) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  for (let i = 1; i <= steps; i++) {
+    const d = stepDist * i;
+    const candX = originX + nx * d;
+    const candZ = originZ + nz * d;
+    const hitSegment = walls.length > 0 && segmentHitsWall(prevX, prevZ, candX, candZ, walls);
+    const hitBox = walls.length > 0 && isInsideWall(candX, candZ, 0.15);
+    if (hitSegment || hitBox) {
+      // Refine exact hit distance between (d - stepDist) and d, then back off 0.55m from the wall
+      let lo = d - stepDist;
+      let hi = d;
+      for (let b = 0; b < 5; b++) {
+        const mid = (lo + hi) * 0.5;
+        const mx = originX + nx * mid;
+        const mz = originZ + nz * mid;
+        if (segmentHitsWall(originX, originZ, mx, mz, walls) || isInsideWall(mx, mz, 0.05)) {
+          hi = mid;
+        } else {
+          lo = mid;
+        }
+      }
+      safeDist = Math.max(0, lo - DROP_WALL_BUFFER_M);
+      break;
+    }
+    safeDist = d;
+    prevX = candX;
+    prevZ = candZ;
+  }
+
+  let outX = originX + nx * safeDist;
+  let outZ = originZ + nz * safeDist;
+
+  // Final AABB pushout pass with buffer
+  for (const w of walls) {
+    const minX = w.minX - DROP_WALL_BUFFER_M;
+    const maxX = w.maxX + DROP_WALL_BUFFER_M;
+    const minZ = w.minZ - DROP_WALL_BUFFER_M;
+    const maxZ = w.maxZ + DROP_WALL_BUFFER_M;
+    if (outX > minX && outX < maxX && outZ > minZ && outZ < maxZ) {
+      const dLeft = Math.abs(outX - minX);
+      const dRight = Math.abs(maxX - outX);
+      const dTop = Math.abs(outZ - minZ);
+      const dBottom = Math.abs(maxZ - outZ);
+      const m = Math.min(dLeft, dRight, dTop, dBottom);
+      if (m === dLeft) outX = minX;
+      else if (m === dRight) outX = maxX;
+      else if (m === dTop) outZ = minZ;
+      else outZ = maxZ;
+    }
+  }
+
+  if (typeof arenaRadiusLimit === 'number' && arenaRadiusLimit > 0) {
+    const r = Math.hypot(outX, outZ);
+    if (r > arenaRadiusLimit) {
+      const s = arenaRadiusLimit / r;
+      outX *= s;
+      outZ *= s;
+    }
+  }
+
+  return { x: outX, y: DROP_FLOOR_Y, z: outZ };
+}
+
+export function resolveLootVisualKind(itemId: string, sourceArchetype?: string): LootVisualKind {
+  if (sourceArchetype === 'skeleton_archer' || sourceArchetype === 'skeleton_hammer_shield') {
+    return 'bone';
+  }
+  switch (itemId) {
+    case 'ancient_wood':
+      return 'ancient_wood';
+    case 'mandrake_root':
+      return 'mandrake_root';
+    case 'bone':
+      return 'bone';
+    case 'ore':
+    case 'earth_essence':
+    case 'gargoyle_heart':
+      return 'ore';
+    case 'crystal_shards':
+    case 'dark_core_shard':
+    case 'ice_dragon_scale':
+    case 'harpy_feather':
+      return 'crystal_shards';
+    case 'wolf_fur':
+    case 'bear_hide':
+    case 'rat_hair':
+      return 'wolf_fur';
+    case 'beast_claw':
+    case 'tusk':
+    case 'boar_tusk':
+      return 'beast_claw';
+    case 'bird_meat':
+      return 'bird_meat';
+    case 'scarab_meat':
+      return 'scarab_meat';
+    case 'beast_meat':
+    case 'rat_meat':
+    case 'boar_meat':
+    case 'bear_meat':
+    case 'bat_meat':
+      return 'beast_meat';
+    case 'potion_red':
+    case 'health_potion':
+    case 'fire_essence':
+      return 'potion_red';
+    case 'potion_blue':
+    case 'mana_potion':
+    case 'water_essence':
+      return 'potion_blue';
+    case 'potion_green':
+    case 'buff_potion':
+      return 'potion_green';
+    default:
+      return 'gem';
+  }
+}
+
+export function getLootVisualConfig(kind: LootVisualKind): { scale: number; groundY: number } {
+  switch (kind) {
+    case 'ancient_wood':
+      return { scale: 1.05, groundY: 0.16 };
+    case 'mandrake_root':
+      return { scale: 1.0, groundY: 0.14 };
+    case 'bone':
+      return { scale: 1.05, groundY: 0.1 };
+    case 'ore':
+      return { scale: 1.05, groundY: 0.14 };
+    case 'crystal_shards':
+      return { scale: 1.12, groundY: 0.12 };
+    case 'wolf_fur':
+      return { scale: 1.0, groundY: 0.13 };
+    case 'beast_claw':
+      return { scale: 1.05, groundY: 0.1 };
+    case 'beast_meat':
+      return { scale: 1.05, groundY: 0.1 };
+    case 'bird_meat':
+      return { scale: 0.96, groundY: 0.12 };
+    case 'scarab_meat':
+      return { scale: 0.95, groundY: 0.12 };
+    case 'potion_red':
+    case 'potion_blue':
+    case 'potion_green':
+      return { scale: 1.05, groundY: 0.16 };
+    case 'gem':
+    default:
+      return { scale: 0.85, groundY: 0.16 };
+  }
+}
+
+export interface LootAssetCache {
+  geometries: {
+    // ancient_wood
+    logTrunk: THREE.CylinderGeometry;
+    logInnerEnd: THREE.CylinderGeometry;
+    logDarkRing: THREE.CylinderGeometry;
+    logBranchCyl: THREE.CylinderGeometry;
+    logBranchBox: THREE.BoxGeometry;
+    // mandrake_root
+    rootBody: THREE.CylinderGeometry;
+    rootLegLarge: THREE.CylinderGeometry;
+    rootLegSmall: THREE.CylinderGeometry;
+    rootStem: THREE.CylinderGeometry;
+    rootLeaf: THREE.PlaneGeometry;
+    // bone
+    boneShaftLong: THREE.CylinderGeometry;
+    boneShaftBox: THREE.BoxGeometry;
+    boneCondyle: THREE.BoxGeometry;
+    boneShard: THREE.BoxGeometry;
+    // ore
+    oreRock: THREE.DodecahedronGeometry;
+    oreGlintDodeca: THREE.DodecahedronGeometry;
+    oreGlintBox: THREE.BoxGeometry;
+    // crystal_shards
+    crystalTall: THREE.ConeGeometry;
+    crystalMed: THREE.ConeGeometry;
+    crystalSmall: THREE.ConeGeometry;
+    crystalTiny: THREE.ConeGeometry;
+    // wolf_fur / bear_hide
+    furCore: THREE.DodecahedronGeometry;
+    furCoilCenter: THREE.CylinderGeometry;
+    furTuftBox: THREE.BoxGeometry;
+    // beast_claw / tusk
+    tuskBase: THREE.CylinderGeometry;
+    tuskTip: THREE.ConeGeometry;
+    // beast_meat
+    meatSlabLarge: THREE.BoxGeometry;
+    meatSlabSmall: THREE.BoxGeometry;
+    meatMarble: THREE.BoxGeometry;
+    meatBoneShaft: THREE.CylinderGeometry;
+    meatBoneKnob: THREE.BoxGeometry;
+    // bird_meat (drumstick) & scarab_meat (carapace)
+    drumstickBulb: THREE.DodecahedronGeometry;
+    drumstickTaper: THREE.ConeGeometry;
+    scarabShell: THREE.DodecahedronGeometry;
+    scarabRuneSpeck: THREE.BoxGeometry;
+    // potions
+    vialLiquid: THREE.CylinderGeometry;
+    vialNeck: THREE.CylinderGeometry;
+    vialCork: THREE.CylinderGeometry;
+    // gem fallback
+    gemOcta: THREE.OctahedronGeometry;
+  };
+  materials: {
+    woodBark: THREE.MeshStandardMaterial;
+    woodEndLight: THREE.MeshStandardMaterial;
+    woodRingDark: THREE.MeshStandardMaterial;
+    rootBrown: THREE.MeshStandardMaterial;
+    rootDark: THREE.MeshStandardMaterial;
+    leafGreen: THREE.MeshStandardMaterial;
+    leafBright: THREE.MeshStandardMaterial;
+    boneLight: THREE.MeshStandardMaterial;
+    boneShade: THREE.MeshStandardMaterial;
+    oreSlate: THREE.MeshStandardMaterial;
+    oreDark: THREE.MeshStandardMaterial;
+    oreGoldGlint: THREE.MeshStandardMaterial;
+    crystalCyan: THREE.MeshStandardMaterial;
+    crystalViolet: THREE.MeshStandardMaterial;
+    furBrown: THREE.MeshStandardMaterial;
+    furHighlight: THREE.MeshStandardMaterial;
+    furDarkCoil: THREE.MeshStandardMaterial;
+    tuskIvory: THREE.MeshStandardMaterial;
+    tuskBaseCream: THREE.MeshStandardMaterial;
+    meatCrimson: THREE.MeshStandardMaterial;
+    meatDeep: THREE.MeshStandardMaterial;
+    meatMarblePink: THREE.MeshStandardMaterial;
+    drumstickRoast: THREE.MeshStandardMaterial;
+    drumstickDark: THREE.MeshStandardMaterial;
+    scarabChitin: THREE.MeshStandardMaterial;
+    scarabChitinDark: THREE.MeshStandardMaterial;
+    scarabRuneCyan: THREE.MeshBasicMaterial;
+    potionRed: THREE.MeshBasicMaterial;
+    potionBlue: THREE.MeshBasicMaterial;
+    potionGreen: THREE.MeshBasicMaterial;
+    potionGlass: THREE.MeshBasicMaterial;
+    potionCork: THREE.MeshStandardMaterial;
+  };
+  gemMaterials: Map<string, THREE.MeshStandardMaterial>;
+}
+
+export function createLootAssetCache(): LootAssetCache {
+  return {
+    geometries: {
+      logTrunk: new THREE.CylinderGeometry(0.18, 0.18, 0.58, 6),
+      logInnerEnd: new THREE.CylinderGeometry(0.145, 0.145, 0.588, 6),
+      logDarkRing: new THREE.CylinderGeometry(0.08, 0.08, 0.594, 6),
+      logBranchCyl: new THREE.CylinderGeometry(0.036, 0.06, 0.22, 5),
+      logBranchBox: new THREE.BoxGeometry(0.08, 0.13, 0.08),
+
+      rootBody: new THREE.CylinderGeometry(0.1, 0.15, 0.34, 6),
+      rootLegLarge: new THREE.CylinderGeometry(0.025, 0.052, 0.24, 5),
+      rootLegSmall: new THREE.CylinderGeometry(0.018, 0.036, 0.18, 5),
+      rootStem: new THREE.CylinderGeometry(0.024, 0.038, 0.14, 5),
+      rootLeaf: new THREE.PlaneGeometry(0.24, 0.13),
+
+      boneShaftLong: new THREE.CylinderGeometry(0.042, 0.048, 0.5, 5),
+      boneShaftBox: new THREE.BoxGeometry(0.4, 0.068, 0.068),
+      boneCondyle: new THREE.BoxGeometry(0.1, 0.078, 0.11),
+      boneShard: new THREE.BoxGeometry(0.13, 0.05, 0.11),
+
+      oreRock: new THREE.DodecahedronGeometry(0.24, 0),
+      oreGlintDodeca: new THREE.DodecahedronGeometry(0.068, 0),
+      oreGlintBox: new THREE.BoxGeometry(0.085, 0.07, 0.075),
+
+      crystalTall: new THREE.ConeGeometry(0.095, 0.46, 5),
+      crystalMed: new THREE.ConeGeometry(0.08, 0.36, 5),
+      crystalSmall: new THREE.ConeGeometry(0.062, 0.26, 5),
+      crystalTiny: new THREE.ConeGeometry(0.052, 0.2, 5),
+
+      furCore: new THREE.DodecahedronGeometry(0.22, 0),
+      furCoilCenter: new THREE.CylinderGeometry(0.068, 0.068, 0.16, 5),
+      furTuftBox: new THREE.BoxGeometry(0.17, 0.1, 0.13),
+
+      tuskBase: new THREE.CylinderGeometry(0.044, 0.082, 0.2, 5),
+      tuskTip: new THREE.ConeGeometry(0.045, 0.22, 5),
+
+      meatSlabLarge: new THREE.BoxGeometry(0.36, 0.11, 0.28),
+      meatSlabSmall: new THREE.BoxGeometry(0.26, 0.105, 0.22),
+      meatMarble: new THREE.BoxGeometry(0.17, 0.125, 0.055),
+      meatBoneShaft: new THREE.CylinderGeometry(0.035, 0.035, 0.26, 5),
+      meatBoneKnob: new THREE.BoxGeometry(0.075, 0.055, 0.095),
+
+      drumstickBulb: new THREE.DodecahedronGeometry(0.14, 0),
+      drumstickTaper: new THREE.ConeGeometry(0.105, 0.24, 5),
+      scarabShell: new THREE.DodecahedronGeometry(0.18, 0),
+      scarabRuneSpeck: new THREE.BoxGeometry(0.045, 0.025, 0.055),
+
+      vialLiquid: new THREE.CylinderGeometry(0.12, 0.12, 0.32, 5),
+      vialNeck: new THREE.CylinderGeometry(0.072, 0.132, 0.09, 5),
+      vialCork: new THREE.CylinderGeometry(0.058, 0.046, 0.09, 5),
+
+      gemOcta: new THREE.OctahedronGeometry(0.22, 0),
+    },
+    materials: {
+      woodBark: new THREE.MeshStandardMaterial({
+        color: 0x78350f,
+        roughness: 0.9,
+        metalness: 0.0,
+        flatShading: true,
+      }),
+      woodEndLight: new THREE.MeshStandardMaterial({
+        color: 0xc2783e,
+        roughness: 0.85,
+        metalness: 0.0,
+        flatShading: true,
+      }),
+      woodRingDark: new THREE.MeshStandardMaterial({
+        color: 0x451a03,
+        roughness: 0.92,
+        metalness: 0.0,
+        flatShading: true,
+      }),
+      rootBrown: new THREE.MeshStandardMaterial({
+        color: 0x854d0e,
+        roughness: 0.88,
+        metalness: 0.0,
+        flatShading: true,
+      }),
+      rootDark: new THREE.MeshStandardMaterial({
+        color: 0x5c3409,
+        roughness: 0.92,
+        metalness: 0.0,
+        flatShading: true,
+      }),
+      leafGreen: new THREE.MeshStandardMaterial({
+        color: 0x15803d,
+        roughness: 0.68,
+        metalness: 0.0,
+        side: THREE.DoubleSide,
+        flatShading: true,
+      }),
+      leafBright: new THREE.MeshStandardMaterial({
+        color: 0x22c55e,
+        roughness: 0.62,
+        metalness: 0.0,
+        side: THREE.DoubleSide,
+        flatShading: true,
+      }),
+      boneLight: new THREE.MeshStandardMaterial({
+        color: 0xe2e8f0,
+        roughness: 0.72,
+        metalness: 0.0,
+        flatShading: true,
+      }),
+      boneShade: new THREE.MeshStandardMaterial({
+        color: 0xcbd5e1,
+        roughness: 0.78,
+        metalness: 0.0,
+        flatShading: true,
+      }),
+      oreSlate: new THREE.MeshStandardMaterial({
+        color: 0x475569,
+        roughness: 0.84,
+        metalness: 0.15,
+        flatShading: true,
+      }),
+      oreDark: new THREE.MeshStandardMaterial({
+        color: 0x334155,
+        roughness: 0.88,
+        metalness: 0.18,
+        flatShading: true,
+      }),
+      oreGoldGlint: new THREE.MeshStandardMaterial({
+        color: 0xf59e0b,
+        emissive: 0x9a3412,
+        emissiveIntensity: 0.35,
+        roughness: 0.3,
+        metalness: 0.7,
+        flatShading: true,
+      }),
+      crystalCyan: new THREE.MeshStandardMaterial({
+        color: 0x06b6d4,
+        emissive: 0x0891b2,
+        emissiveIntensity: 0.48,
+        roughness: 0.22,
+        metalness: 0.15,
+        flatShading: true,
+      }),
+      crystalViolet: new THREE.MeshStandardMaterial({
+        color: 0x8b5cf6,
+        emissive: 0x6d28d9,
+        emissiveIntensity: 0.48,
+        roughness: 0.22,
+        metalness: 0.15,
+        flatShading: true,
+      }),
+      furBrown: new THREE.MeshStandardMaterial({
+        color: 0x783b31,
+        roughness: 0.92,
+        metalness: 0.0,
+        flatShading: true,
+      }),
+      furHighlight: new THREE.MeshStandardMaterial({
+        color: 0x9c8273,
+        roughness: 0.88,
+        metalness: 0.0,
+        flatShading: true,
+      }),
+      furDarkCoil: new THREE.MeshStandardMaterial({
+        color: 0x3f1d17,
+        roughness: 0.95,
+        metalness: 0.0,
+        flatShading: true,
+      }),
+      tuskIvory: new THREE.MeshStandardMaterial({
+        color: 0xf1f5f9,
+        roughness: 0.55,
+        metalness: 0.05,
+        flatShading: true,
+      }),
+      tuskBaseCream: new THREE.MeshStandardMaterial({
+        color: 0xd6d3d1,
+        roughness: 0.68,
+        metalness: 0.0,
+        flatShading: true,
+      }),
+      meatCrimson: new THREE.MeshStandardMaterial({
+        color: 0xb91c1c,
+        roughness: 0.62,
+        metalness: 0.0,
+        flatShading: true,
+      }),
+      meatDeep: new THREE.MeshStandardMaterial({
+        color: 0x991b1b,
+        roughness: 0.68,
+        metalness: 0.0,
+        flatShading: true,
+      }),
+      meatMarblePink: new THREE.MeshStandardMaterial({
+        color: 0xfecaca,
+        roughness: 0.55,
+        metalness: 0.0,
+        flatShading: true,
+      }),
+      drumstickRoast: new THREE.MeshStandardMaterial({
+        color: 0xb45309,
+        roughness: 0.65,
+        metalness: 0.0,
+        flatShading: true,
+      }),
+      drumstickDark: new THREE.MeshStandardMaterial({
+        color: 0x9a3412,
+        roughness: 0.72,
+        metalness: 0.0,
+        flatShading: true,
+      }),
+      scarabChitin: new THREE.MeshStandardMaterial({
+        color: 0x312e4a,
+        roughness: 0.42,
+        metalness: 0.25,
+        flatShading: true,
+      }),
+      scarabChitinDark: new THREE.MeshStandardMaterial({
+        color: 0x1b162a,
+        roughness: 0.5,
+        metalness: 0.2,
+        flatShading: true,
+      }),
+      scarabRuneCyan: new THREE.MeshBasicMaterial({ color: 0x2dd4bf }),
+      potionRed: new THREE.MeshBasicMaterial({ color: 0xef4444 }),
+      potionBlue: new THREE.MeshBasicMaterial({ color: 0x3b82f6 }),
+      potionGreen: new THREE.MeshBasicMaterial({ color: 0x22c55e }),
+      potionGlass: new THREE.MeshBasicMaterial({
+        color: 0xe2e8f0,
+        transparent: true,
+        opacity: 0.55,
+        depthWrite: false,
+      }),
+      potionCork: new THREE.MeshStandardMaterial({
+        color: 0x92400e,
+        roughness: 0.9,
+        metalness: 0.0,
+        flatShading: true,
+      }),
+    },
+    gemMaterials: new Map(),
+  };
+}
+
+function makeCachedLootMesh(geo: THREE.BufferGeometry, mat: THREE.Material): THREE.Mesh {
+  const m = new THREE.Mesh(geo, mat);
+  m.castShadow = false;
+  m.receiveShadow = false;
+  m.userData.sharedLootAsset = true;
+  return m;
+}
+
+export function buildLowPolyLootMesh(
+  cache: LootAssetCache,
+  kind: LootVisualKind,
+  fallbackColorHex = '#f59e0b'
+): THREE.Group {
+  const group = new THREE.Group();
+  const g = cache.geometries;
+  const mat = cache.materials;
+
+  switch (kind) {
+    case 'ancient_wood': {
+      const trunk = makeCachedLootMesh(g.logTrunk, mat.woodBark);
+      trunk.rotation.z = Math.PI / 2;
+      const endLight = makeCachedLootMesh(g.logInnerEnd, mat.woodEndLight);
+      endLight.rotation.z = Math.PI / 2;
+      const darkRing = makeCachedLootMesh(g.logDarkRing, mat.woodRingDark);
+      darkRing.rotation.z = Math.PI / 2;
+
+      const branch1 = makeCachedLootMesh(g.logBranchCyl, mat.woodBark);
+      branch1.position.set(-0.08, 0.14, 0.04);
+      branch1.rotation.set(0.22, 0.1, 0.42);
+
+      const branch2 = makeCachedLootMesh(g.logBranchBox, mat.woodBark);
+      branch2.position.set(0.14, 0.06, -0.14);
+      branch2.rotation.set(-0.68, 0.15, -0.32);
+
+      group.add(trunk, endLight, darkRing, branch1, branch2);
+      break;
+    }
+
+    case 'mandrake_root': {
+      const body = makeCachedLootMesh(g.rootBody, mat.rootBrown);
+      body.position.set(0, 0.05, 0);
+      body.rotation.set(0.32, 0.2, 0.16);
+
+      const leg1 = makeCachedLootMesh(g.rootLegLarge, mat.rootBrown);
+      leg1.position.set(-0.11, -0.04, 0.09);
+      leg1.rotation.set(0.95, 0.2, 0.55);
+
+      const leg2 = makeCachedLootMesh(g.rootLegLarge, mat.rootDark);
+      leg2.position.set(0.1, -0.05, 0.06);
+      leg2.rotation.set(0.82, -0.3, -0.6);
+
+      const leg3 = makeCachedLootMesh(g.rootLegSmall, mat.rootBrown);
+      leg3.position.set(-0.04, -0.06, -0.11);
+      leg3.rotation.set(-0.92, 0.1, 0.25);
+
+      const leg4 = makeCachedLootMesh(g.rootLegSmall, mat.rootDark);
+      leg4.position.set(0.14, -0.07, -0.04);
+      leg4.rotation.set(-0.5, 0.4, -0.98);
+
+      const stem = makeCachedLootMesh(g.rootStem, mat.leafGreen);
+      stem.position.set(0.02, 0.2, -0.05);
+      stem.rotation.set(-0.22, 0, -0.15);
+
+      const leaf1 = makeCachedLootMesh(g.rootLeaf, mat.leafGreen);
+      leaf1.position.set(-0.11, 0.27, -0.04);
+      leaf1.rotation.set(-0.35, 0.35, 0.42);
+
+      const leaf2 = makeCachedLootMesh(g.rootLeaf, mat.leafBright);
+      leaf2.position.set(0.13, 0.24, -0.08);
+      leaf2.rotation.set(-0.2, -0.45, -0.52);
+
+      const leaf3 = makeCachedLootMesh(g.rootLeaf, mat.leafGreen);
+      leaf3.position.set(0.02, 0.26, 0.07);
+      leaf3.scale.setScalar(0.8);
+      leaf3.rotation.set(0.55, 0.1, 0.12);
+
+      group.add(body, leg1, leg2, leg3, leg4, stem, leaf1, leaf2, leaf3);
+      break;
+    }
+
+    case 'bone': {
+      // Main bone shaft + twin condyle ends
+      const boneA = new THREE.Group();
+      const shaftA = makeCachedLootMesh(g.boneShaftLong, mat.boneLight);
+      shaftA.rotation.z = Math.PI / 2;
+      const endA1 = makeCachedLootMesh(g.boneCondyle, mat.boneLight);
+      endA1.position.set(-0.25, 0, 0.01);
+      endA1.rotation.y = 0.25;
+      const endA2 = makeCachedLootMesh(g.boneCondyle, mat.boneLight);
+      endA2.position.set(0.25, 0, -0.01);
+      endA2.rotation.y = -0.2;
+      boneA.add(shaftA, endA1, endA2);
+      boneA.position.set(0, 0.03, -0.04);
+      boneA.rotation.y = 0.24;
+
+      // Crossed secondary bone
+      const boneB = new THREE.Group();
+      const shaftB = makeCachedLootMesh(g.boneShaftBox, mat.boneShade);
+      const endB1 = makeCachedLootMesh(g.boneCondyle, mat.boneShade);
+      endB1.scale.setScalar(0.82);
+      endB1.position.set(-0.2, 0, 0);
+      const endB2 = makeCachedLootMesh(g.boneCondyle, mat.boneShade);
+      endB2.scale.setScalar(0.82);
+      endB2.position.set(0.2, 0, 0);
+      boneB.add(shaftB, endB1, endB2);
+      boneB.position.set(-0.04, -0.01, 0.12);
+      boneB.rotation.set(0, -0.48, 0.08);
+
+      // Broken jaw/bone fragment beside them
+      const shard = makeCachedLootMesh(g.boneShard, mat.boneLight);
+      shard.position.set(0.17, -0.01, 0.14);
+      shard.rotation.set(0.1, 0.65, -0.08);
+
+      group.add(boneA, boneB, shard);
+      break;
+    }
+
+    case 'ore': {
+      const rock1 = makeCachedLootMesh(g.oreRock, mat.oreSlate);
+      rock1.position.set(-0.07, 0.04, -0.02);
+      rock1.scale.set(1.1, 0.85, 0.96);
+      rock1.rotation.set(0.2, 0.4, 0.15);
+
+      const rock2 = makeCachedLootMesh(g.oreRock, mat.oreDark);
+      rock2.position.set(0.15, -0.01, 0.08);
+      rock2.scale.set(0.76, 0.68, 0.82);
+      rock2.rotation.set(0.55, 1.1, 0.32);
+
+      const glint1 = makeCachedLootMesh(g.oreGlintDodeca, mat.oreGoldGlint);
+      glint1.position.set(-0.04, 0.19, 0.06);
+      glint1.rotation.set(0.4, 0.8, 0.2);
+
+      const glint2 = makeCachedLootMesh(g.oreGlintBox, mat.oreGoldGlint);
+      glint2.position.set(-0.22, 0.07, 0.08);
+      glint2.rotation.set(0.3, -0.5, 0.6);
+
+      const glint3 = makeCachedLootMesh(g.oreGlintDodeca, mat.oreGoldGlint);
+      glint3.position.set(0.18, 0.11, 0.13);
+      glint3.scale.setScalar(0.85);
+
+      const glint4 = makeCachedLootMesh(g.oreGlintBox, mat.oreGoldGlint);
+      glint4.position.set(0.05, 0.09, -0.15);
+      glint4.scale.setScalar(0.75);
+      glint4.rotation.set(-0.4, 0.7, 0.3);
+
+      group.add(rock1, rock2, glint1, glint2, glint3, glint4);
+      break;
+    }
+
+    case 'crystal_shards': {
+      const c1 = makeCachedLootMesh(g.crystalTall, mat.crystalCyan);
+      c1.position.set(-0.05, 0.16, 0);
+      c1.rotation.set(0.05, 0.2, 0.08);
+
+      const c2 = makeCachedLootMesh(g.crystalMed, mat.crystalViolet);
+      c2.position.set(0.13, 0.11, 0.05);
+      c2.rotation.set(0.14, 0.6, -0.25);
+
+      const c3 = makeCachedLootMesh(g.crystalSmall, mat.crystalCyan);
+      c3.position.set(-0.17, 0.07, 0.08);
+      c3.rotation.set(0.18, -0.4, 0.34);
+
+      const c4 = makeCachedLootMesh(g.crystalTiny, mat.crystalViolet);
+      c4.position.set(0.03, 0.04, 0.14);
+      c4.rotation.set(0.34, 0.3, -0.12);
+
+      group.add(c1, c2, c3, c4);
+      break;
+    }
+
+    case 'wolf_fur': {
+      const core = makeCachedLootMesh(g.furCore, mat.furBrown);
+      core.scale.set(1.12, 0.62, 1.06);
+      core.position.set(0, 0.01, 0);
+
+      const coil = makeCachedLootMesh(g.furCoilCenter, mat.furDarkCoil);
+      coil.position.set(0, 0.04, 0);
+      coil.rotation.set(0.15, 0.3, 0.1);
+
+      group.add(core, coil);
+      for (let i = 0; i < 6; i++) {
+        const angle = (i / 6) * Math.PI * 2;
+        const tuft = makeCachedLootMesh(
+          g.furTuftBox,
+          i % 2 === 0 ? mat.furBrown : mat.furHighlight
+        );
+        tuft.position.set(Math.cos(angle) * 0.17, 0.01 + (i % 2) * 0.02, Math.sin(angle) * 0.17);
+        tuft.rotation.set(0.22 * Math.sin(angle), -angle + 0.45, 0.28 * Math.cos(angle));
+        group.add(tuft);
+      }
+      break;
+    }
+
+    case 'beast_claw': {
+      for (let idx = 0; idx < 2; idx++) {
+        const claw = new THREE.Group();
+        const base = makeCachedLootMesh(g.tuskBase, mat.tuskBaseCream);
+        base.rotation.z = Math.PI / 2 - 0.18;
+        base.position.set(-0.08, 0.02, 0);
+
+        const tip = makeCachedLootMesh(g.tuskTip, mat.tuskIvory);
+        tip.rotation.z = -Math.PI / 2 + 0.48;
+        tip.position.set(0.09, -0.01, 0);
+
+        claw.add(base, tip);
+        claw.position.set(idx === 0 ? -0.11 : 0.11, 0.01, idx === 0 ? -0.04 : 0.06);
+        claw.rotation.set(0.08, idx === 0 ? 0.55 : -0.35, 0);
+        group.add(claw);
+      }
+      break;
+    }
+
+    case 'beast_meat': {
+      const slab1 = makeCachedLootMesh(g.meatSlabLarge, mat.meatCrimson);
+      slab1.position.set(-0.03, 0.01, 0);
+      slab1.rotation.set(0.05, 0.18, -0.04);
+
+      const slab2 = makeCachedLootMesh(g.meatSlabSmall, mat.meatDeep);
+      slab2.position.set(-0.08, 0.03, 0.03);
+      slab2.rotation.set(-0.04, -0.34, 0.06);
+
+      const marble = makeCachedLootMesh(g.meatMarble, mat.meatMarblePink);
+      marble.position.set(0.0, 0.02, 0.01);
+      marble.rotation.set(0.05, 0.22, -0.04);
+
+      const shaft = makeCachedLootMesh(g.meatBoneShaft, mat.tuskIvory);
+      shaft.rotation.z = Math.PI / 2;
+      shaft.position.set(0.22, 0.01, -0.02);
+
+      const knob = makeCachedLootMesh(g.meatBoneKnob, mat.tuskIvory);
+      knob.position.set(0.34, 0.01, -0.02);
+      knob.rotation.y = 0.2;
+
+      group.add(slab1, slab2, marble, shaft, knob);
+      break;
+    }
+
+    case 'bird_meat': {
+      // Small faceted red-brown drumstick resting on the ground
+      const bulb = makeCachedLootMesh(g.drumstickBulb, mat.drumstickRoast);
+      bulb.scale.set(1.18, 0.85, 0.92);
+      bulb.position.set(-0.08, 0.02, 0);
+
+      const taper = makeCachedLootMesh(g.drumstickTaper, mat.drumstickDark);
+      taper.rotation.z = -Math.PI / 2;
+      taper.position.set(0.08, 0.01, 0);
+
+      const boneEnd = makeCachedLootMesh(g.meatBoneShaft, mat.tuskIvory);
+      boneEnd.scale.set(0.75, 0.7, 0.75);
+      boneEnd.rotation.z = Math.PI / 2;
+      boneEnd.position.set(0.22, 0.0, 0);
+
+      const knob = makeCachedLootMesh(g.meatBoneKnob, mat.tuskIvory);
+      knob.scale.setScalar(0.8);
+      knob.position.set(0.31, 0.0, 0);
+
+      group.add(bulb, taper, boneEnd, knob);
+      break;
+    }
+
+    case 'scarab_meat': {
+      // Tiny dark purple-black faceted carapace with glowing cyan-emerald rune specks
+      const shell = makeCachedLootMesh(g.scarabShell, mat.scarabChitin);
+      shell.scale.set(0.95, 0.55, 1.32);
+      shell.position.set(0, 0.02, 0);
+
+      const pronotum = makeCachedLootMesh(g.scarabShell, mat.scarabChitinDark);
+      pronotum.scale.set(0.76, 0.45, 0.58);
+      pronotum.position.set(0, 0.01, -0.18);
+
+      const runeL = makeCachedLootMesh(g.scarabRuneSpeck, mat.scarabRuneCyan);
+      runeL.position.set(-0.06, 0.11, 0.04);
+      runeL.rotation.y = 0.25;
+
+      const runeR = makeCachedLootMesh(g.scarabRuneSpeck, mat.scarabRuneCyan);
+      runeR.position.set(0.06, 0.11, 0.04);
+      runeR.rotation.y = -0.25;
+
+      group.add(shell, pronotum, runeL, runeR);
+      break;
+    }
+
+    case 'potion_red':
+    case 'potion_blue':
+    case 'potion_green': {
+      const liquidMat =
+        kind === 'potion_red'
+          ? mat.potionRed
+          : kind === 'potion_blue'
+          ? mat.potionBlue
+          : mat.potionGreen;
+      const body = makeCachedLootMesh(g.vialLiquid, liquidMat);
+      body.position.set(0, 0.02, 0);
+
+      const neck = makeCachedLootMesh(g.vialNeck, mat.potionGlass);
+      neck.position.set(0, 0.21, 0);
+
+      const cork = makeCachedLootMesh(g.vialCork, mat.potionCork);
+      cork.position.set(0, 0.28, 0);
+
+      // Slight jaunty tilt on floor
+      group.rotation.z = 0.14;
+      group.add(body, neck, cork);
+      break;
+    }
+
+    case 'gem':
+    default: {
+      let gemMat = cache.gemMaterials.get(fallbackColorHex);
+      if (!gemMat) {
+        const col = new THREE.Color(fallbackColorHex);
+        gemMat = new THREE.MeshStandardMaterial({
+          color: col,
+          emissive: col,
+          emissiveIntensity: 0.65,
+          roughness: 0.25,
+          flatShading: true,
+        });
+        cache.gemMaterials.set(fallbackColorHex, gemMat);
+      }
+      const gem = makeCachedLootMesh(g.gemOcta, gemMat);
+      group.add(gem);
+      break;
+    }
+  }
+
+  return group;
+}
+
+export function disposeLootAssetCache(cache: LootAssetCache): void {
+  for (const geo of Object.values(cache.geometries)) {
+    geo.dispose();
+  }
+  for (const mat of Object.values(cache.materials)) {
+    mat.dispose();
+  }
+  for (const gemMat of cache.gemMaterials.values()) {
+    gemMat.dispose();
+  }
+  cache.gemMaterials.clear();
+}
+
+// ============================================================================
+// DAY/NIGHT STAGE HELPER & AMBIENT HUNTABLE CRITTER CACHE (BIRDS & SCARABS)
+// ============================================================================
+
+export function isDaytimeStage(stageIndex: number): boolean {
+  return stageIndex <= 2;
+}
+
+export const AMBIENT_CRITTER_XP_REWARD = 18;
+export const AMBIENT_CRITTER_RESPAWN_SEC = 40.0;
+export const AMBIENT_BIRD_HIT_RADIUS = 0.8;
+export const AMBIENT_SCARAB_HIT_RADIUS = 0.75;
+export const AMBIENT_BIRD_ZONE_COUNT = 3;
+export const AMBIENT_SCARAB_ZONE_COUNT = 4;
+
+export interface CritterAssetCache {
+  geometries: {
+    birdBody: THREE.DodecahedronGeometry;
+    birdHead: THREE.DodecahedronGeometry;
+    birdBeak: THREE.ConeGeometry;
+    birdWingInner: THREE.BoxGeometry;
+    birdWingTip: THREE.BoxGeometry;
+    birdTail: THREE.BoxGeometry;
+    birdEye: THREE.BoxGeometry;
+    scarabElytra: THREE.DodecahedronGeometry;
+    scarabPronotum: THREE.DodecahedronGeometry;
+    scarabMandible: THREE.ConeGeometry;
+    scarabLeg: THREE.BoxGeometry;
+    scarabRune: THREE.BoxGeometry;
+  };
+  materials: {
+    birdBrown: THREE.MeshStandardMaterial;
+    birdBreast: THREE.MeshStandardMaterial;
+    birdSkyBlue: THREE.MeshStandardMaterial;
+    birdBeakGold: THREE.MeshStandardMaterial;
+    birdEyeDark: THREE.MeshBasicMaterial;
+    scarabShell: THREE.MeshStandardMaterial;
+    scarabDark: THREE.MeshStandardMaterial;
+    scarabRuneGlow: THREE.MeshBasicMaterial;
+  };
+}
+
+export function createCritterAssetCache(): CritterAssetCache {
+  return {
+    geometries: {
+      birdBody: new THREE.DodecahedronGeometry(0.32, 0),
+      birdHead: new THREE.DodecahedronGeometry(0.21, 0),
+      birdBeak: new THREE.ConeGeometry(0.065, 0.2, 4),
+      birdWingInner: new THREE.BoxGeometry(0.46, 0.055, 0.26),
+      birdWingTip: new THREE.BoxGeometry(0.38, 0.045, 0.22),
+      birdTail: new THREE.BoxGeometry(0.26, 0.045, 0.36),
+      birdEye: new THREE.BoxGeometry(0.045, 0.045, 0.045),
+
+      scarabElytra: new THREE.DodecahedronGeometry(0.34, 0),
+      scarabPronotum: new THREE.DodecahedronGeometry(0.24, 0),
+      scarabMandible: new THREE.ConeGeometry(0.045, 0.22, 4),
+      scarabLeg: new THREE.BoxGeometry(0.28, 0.055, 0.06),
+      scarabRune: new THREE.BoxGeometry(0.055, 0.025, 0.075),
+    },
+    materials: {
+      birdBrown: new THREE.MeshStandardMaterial({
+        color: 0x9a5b32,
+        roughness: 0.8,
+        metalness: 0.0,
+        flatShading: true,
+      }),
+      birdBreast: new THREE.MeshStandardMaterial({
+        color: 0xd4a373,
+        roughness: 0.82,
+        metalness: 0.0,
+        flatShading: true,
+      }),
+      birdSkyBlue: new THREE.MeshStandardMaterial({
+        color: 0x60a5fa,
+        roughness: 0.65,
+        metalness: 0.0,
+        flatShading: true,
+      }),
+      birdBeakGold: new THREE.MeshStandardMaterial({
+        color: 0xfbbf24,
+        roughness: 0.45,
+        metalness: 0.1,
+        flatShading: true,
+      }),
+      birdEyeDark: new THREE.MeshBasicMaterial({ color: 0x0f172a }),
+      scarabShell: new THREE.MeshStandardMaterial({
+        color: 0x342a4f,
+        roughness: 0.4,
+        metalness: 0.3,
+        flatShading: true,
+      }),
+      scarabDark: new THREE.MeshStandardMaterial({
+        color: 0x1c162b,
+        roughness: 0.55,
+        metalness: 0.2,
+        flatShading: true,
+      }),
+      scarabRuneGlow: new THREE.MeshBasicMaterial({ color: 0x2dd4bf }),
+    },
+  };
+}
+
+function makeCachedCritterMesh(geo: THREE.BufferGeometry, mat: THREE.Material): THREE.Mesh {
+  const m = new THREE.Mesh(geo, mat);
+  m.castShadow = false;
+  m.receiveShadow = false;
+  m.userData.sharedCritterAsset = true;
+  return m;
+}
+
+export function buildForestBirdMesh(cache: CritterAssetCache): {
+  group: THREE.Group;
+  leftWingPivot: THREE.Group;
+  rightWingPivot: THREE.Group;
+} {
+  const group = new THREE.Group();
+  const g = cache.geometries;
+  const m = cache.materials;
+
+  // Body facing -Z (matches yaw convention)
+  const body = makeCachedCritterMesh(g.birdBody, m.birdBrown);
+  body.scale.set(0.88, 0.82, 1.32);
+
+  const breast = makeCachedCritterMesh(g.birdBody, m.birdBreast);
+  breast.scale.set(0.76, 0.62, 0.96);
+  breast.position.set(0, -0.09, -0.05);
+
+  const head = makeCachedCritterMesh(g.birdHead, m.birdBrown);
+  head.position.set(0, 0.16, -0.34);
+
+  const cheek = makeCachedCritterMesh(g.birdHead, m.birdSkyBlue);
+  cheek.scale.set(0.95, 0.58, 0.72);
+  cheek.position.set(0, 0.12, -0.39);
+
+  const beak = makeCachedCritterMesh(g.birdBeak, m.birdBeakGold);
+  beak.rotation.x = -Math.PI / 2;
+  beak.position.set(0, 0.13, -0.57);
+
+  const eyeL = makeCachedCritterMesh(g.birdEye, m.birdEyeDark);
+  eyeL.position.set(-0.13, 0.18, -0.45);
+  const eyeR = makeCachedCritterMesh(g.birdEye, m.birdEyeDark);
+  eyeR.position.set(0.13, 0.18, -0.45);
+
+  const tail = makeCachedCritterMesh(g.birdTail, m.birdBrown);
+  tail.position.set(0, 0.04, 0.5);
+  tail.rotation.x = 0.15;
+
+  const tailTrim = makeCachedCritterMesh(g.birdTail, m.birdSkyBlue);
+  tailTrim.scale.set(0.78, 0.9, 0.42);
+  tailTrim.position.set(0, 0.05, 0.62);
+  tailTrim.rotation.x = 0.15;
+
+  // Left wing pivot (-X)
+  const leftWingPivot = new THREE.Group();
+  leftWingPivot.position.set(-0.22, 0.08, -0.04);
+  const lwInner = makeCachedCritterMesh(g.birdWingInner, m.birdBrown);
+  lwInner.position.set(-0.24, 0, 0.02);
+  const lwTip = makeCachedCritterMesh(g.birdWingTip, m.birdSkyBlue);
+  lwTip.position.set(-0.56, 0.02, 0.06);
+  lwTip.rotation.y = 0.16;
+  leftWingPivot.add(lwInner, lwTip);
+
+  // Right wing pivot (+X)
+  const rightWingPivot = new THREE.Group();
+  rightWingPivot.position.set(0.22, 0.08, -0.04);
+  const rwInner = makeCachedCritterMesh(g.birdWingInner, m.birdBrown);
+  rwInner.position.set(0.24, 0, 0.02);
+  const rwTip = makeCachedCritterMesh(g.birdWingTip, m.birdSkyBlue);
+  rwTip.position.set(0.56, 0.02, 0.06);
+  rwTip.rotation.y = -0.16;
+  rightWingPivot.add(rwInner, rwTip);
+
+  group.add(body, breast, head, cheek, beak, eyeL, eyeR, tail, tailTrim, leftWingPivot, rightWingPivot);
+  group.scale.setScalar(0.55);
+  return { group, leftWingPivot, rightWingPivot };
+}
+
+export function buildDungeonScarabMesh(cache: CritterAssetCache): {
+  group: THREE.Group;
+  legPivots: THREE.Group[];
+} {
+  const group = new THREE.Group();
+  const g = cache.geometries;
+  const m = cache.materials;
+
+  // Domed obsidian-violet shell (head faces -Z, back faces +Y away from wall)
+  const elytra = makeCachedCritterMesh(g.scarabElytra, m.scarabShell);
+  elytra.scale.set(0.95, 0.56, 1.32);
+  elytra.position.set(0, 0.12, 0.08);
+
+  const pronotum = makeCachedCritterMesh(g.scarabPronotum, m.scarabDark);
+  pronotum.scale.set(1.0, 0.55, 0.72);
+  pronotum.position.set(0, 0.1, -0.32);
+
+  const head = makeCachedCritterMesh(g.scarabPronotum, m.scarabDark);
+  head.scale.set(0.68, 0.42, 0.52);
+  head.position.set(0, 0.07, -0.5);
+
+  const mandL = makeCachedCritterMesh(g.scarabMandible, m.scarabShell);
+  mandL.position.set(-0.11, 0.06, -0.66);
+  mandL.rotation.set(-Math.PI / 2, 0, -0.32);
+  const mandR = makeCachedCritterMesh(g.scarabMandible, m.scarabShell);
+  mandR.position.set(0.11, 0.06, -0.66);
+  mandR.rotation.set(-Math.PI / 2, 0, 0.32);
+
+  // Glowing cyan-emerald eyes + dorsal rune accents
+  const eyeL = makeCachedCritterMesh(g.scarabRune, m.scarabRuneGlow);
+  eyeL.scale.set(0.75, 0.9, 0.65);
+  eyeL.position.set(-0.1, 0.11, -0.56);
+  const eyeR = makeCachedCritterMesh(g.scarabRune, m.scarabRuneGlow);
+  eyeR.scale.set(0.75, 0.9, 0.65);
+  eyeR.position.set(0.1, 0.11, -0.56);
+
+  const rune1 = makeCachedCritterMesh(g.scarabRune, m.scarabRuneGlow);
+  rune1.position.set(-0.11, 0.29, 0.04);
+  rune1.rotation.y = 0.24;
+  const rune2 = makeCachedCritterMesh(g.scarabRune, m.scarabRuneGlow);
+  rune2.position.set(0.11, 0.29, 0.04);
+  rune2.rotation.y = -0.24;
+  const rune3 = makeCachedCritterMesh(g.scarabRune, m.scarabRuneGlow);
+  rune3.scale.setScalar(0.8);
+  rune3.position.set(-0.08, 0.28, 0.2);
+  const rune4 = makeCachedCritterMesh(g.scarabRune, m.scarabRuneGlow);
+  rune4.scale.setScalar(0.8);
+  rune4.position.set(0.08, 0.28, 0.2);
+
+  // 6 animated scuttling legs (3 left, 3 right)
+  const legPivots: THREE.Group[] = [];
+  const legZs = [-0.26, 0.04, 0.3];
+  for (let i = 0; i < 3; i++) {
+    for (const side of [-1, 1] as const) {
+      const pivot = new THREE.Group();
+      pivot.position.set(side * 0.24, 0.06, legZs[i]);
+      const leg = makeCachedCritterMesh(g.scarabLeg, m.scarabDark);
+      leg.position.set(side * 0.14, -0.02, 0);
+      leg.rotation.z = -side * 0.28;
+      pivot.add(leg);
+      group.add(pivot);
+      legPivots.push(pivot);
+    }
+  }
+
+  group.add(elytra, pronotum, head, mandL, mandR, eyeL, eyeR, rune1, rune2, rune3, rune4);
+  group.scale.setScalar(0.55);
+  return { group, legPivots };
+}
+
+export function disposeCritterAssetCache(cache: CritterAssetCache): void {
+  for (const geo of Object.values(cache.geometries)) {
+    geo.dispose();
+  }
+  for (const mat of Object.values(cache.materials)) {
+    mat.dispose();
+  }
+}
+
+
 
 

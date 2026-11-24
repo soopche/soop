@@ -8,6 +8,30 @@ import {
   buildEarthquakeLineVisual,
   isMobileTouchDevice,
   computeRendererGraphicsConfig,
+  LOOT_WALKOVER_PICKUP_RADIUS,
+  LOOT_HOVER_AMPLITUDE,
+  resolveLootVisualKind,
+  getLootVisualConfig,
+  createLootAssetCache,
+  buildLowPolyLootMesh,
+  disposeLootAssetCache,
+  type LootVisualKind,
+  isDaytimeStage,
+  AMBIENT_CRITTER_XP_REWARD,
+  AMBIENT_CRITTER_RESPAWN_SEC,
+  AMBIENT_BIRD_HIT_RADIUS,
+  AMBIENT_SCARAB_HIT_RADIUS,
+  AMBIENT_BIRD_ZONE_COUNT,
+  AMBIENT_SCARAB_ZONE_COUNT,
+  createCritterAssetCache,
+  buildForestBirdMesh,
+  buildDungeonScarabMesh,
+  disposeCritterAssetCache,
+  DROP_TARGET_DISTANCE_M,
+  DROP_WALL_BUFFER_M,
+  DROP_FLOOR_Y,
+  DROP_LOCAL_PICKUP_LOCK_SEC,
+  computeSafeGroundDropPosition,
 } from './world3d';
 import { EQUIPMENT_CATALOG, STONE_CRUSHER_BOULDER_RADIUS } from './spells';
 
@@ -199,5 +223,218 @@ test('isMobileTouchDevice detects coarse pointer and touch points safely', () =>
     }
   }
 });
+
+test('Low-poly loot drop cache builds all 9 resource types + gem fallback with flatShading, no shadows, no PointLights, and shared GPU buffers', () => {
+  assert.equal(LOOT_WALKOVER_PICKUP_RADIUS, 1.45);
+  assert.equal(LOOT_HOVER_AMPLITUDE, 0.04);
+
+  // Mapping checks
+  assert.equal(resolveLootVisualKind('ancient_wood'), 'ancient_wood');
+  assert.equal(resolveLootVisualKind('mandrake_root'), 'mandrake_root');
+  assert.equal(resolveLootVisualKind('bone'), 'bone');
+  assert.equal(resolveLootVisualKind('dark_core_shard', 'skeleton_archer'), 'bone');
+  assert.equal(resolveLootVisualKind('earth_essence', 'skeleton_hammer_shield'), 'bone');
+  assert.equal(resolveLootVisualKind('ore'), 'ore');
+  assert.equal(resolveLootVisualKind('earth_essence'), 'ore');
+  assert.equal(resolveLootVisualKind('gargoyle_heart'), 'ore');
+  assert.equal(resolveLootVisualKind('crystal_shards'), 'crystal_shards');
+  assert.equal(resolveLootVisualKind('dark_core_shard'), 'crystal_shards');
+  assert.equal(resolveLootVisualKind('ice_dragon_scale'), 'crystal_shards');
+  assert.equal(resolveLootVisualKind('wolf_fur'), 'wolf_fur');
+  assert.equal(resolveLootVisualKind('bear_hide'), 'wolf_fur');
+  assert.equal(resolveLootVisualKind('rat_hair'), 'wolf_fur');
+  assert.equal(resolveLootVisualKind('beast_claw'), 'beast_claw');
+  assert.equal(resolveLootVisualKind('tusk'), 'beast_claw');
+  assert.equal(resolveLootVisualKind('boar_tusk'), 'beast_claw');
+  assert.equal(resolveLootVisualKind('beast_meat'), 'beast_meat');
+  assert.equal(resolveLootVisualKind('rat_meat'), 'beast_meat');
+  assert.equal(resolveLootVisualKind('boar_meat'), 'beast_meat');
+  assert.equal(resolveLootVisualKind('bear_meat'), 'beast_meat');
+  assert.equal(resolveLootVisualKind('bat_meat'), 'beast_meat');
+  assert.equal(resolveLootVisualKind('health_potion'), 'potion_red');
+  assert.equal(resolveLootVisualKind('mana_potion'), 'potion_blue');
+  assert.equal(resolveLootVisualKind('buff_potion'), 'potion_green');
+  assert.equal(resolveLootVisualKind('bird_meat'), 'bird_meat');
+  assert.equal(resolveLootVisualKind('scarab_meat'), 'scarab_meat');
+  assert.equal(resolveLootVisualKind('unknown_relic'), 'gem');
+
+  const cache = createLootAssetCache();
+  const allKinds: LootVisualKind[] = [
+    'ancient_wood',
+    'mandrake_root',
+    'bone',
+    'ore',
+    'crystal_shards',
+    'wolf_fur',
+    'beast_claw',
+    'beast_meat',
+    'bird_meat',
+    'scarab_meat',
+    'potion_red',
+    'potion_blue',
+    'potion_green',
+    'gem',
+  ];
+
+  for (const kind of allKinds) {
+    const cfg = getLootVisualConfig(kind);
+    assert.ok(cfg.scale >= 0.8 && cfg.scale <= 1.15, `${kind} scale ${cfg.scale} out of 0.8..1.15`);
+    assert.ok(cfg.groundY >= 0.08 && cfg.groundY <= 0.2, `${kind} groundY ${cfg.groundY} not resting near floor`);
+
+    const a = buildLowPolyLootMesh(cache, kind, '#f59e0b');
+    const b = buildLowPolyLootMesh(cache, kind, '#f59e0b');
+    const stats = countGroupTriangles(a);
+    assert.ok(stats.meshes >= 1, `${kind} should build at least 1 mesh`);
+    assert.ok(stats.triangles > 0 && stats.triangles <= 220, `${kind} should stay ultra low-poly (${stats.triangles} tris)`);
+
+    const meshesA: THREE.Mesh[] = [];
+    const meshesB: THREE.Mesh[] = [];
+    a.traverse((child) => {
+      assert.equal(child instanceof THREE.PointLight, false, `${kind} must have zero PointLights`);
+      if (child instanceof THREE.Mesh) {
+        meshesA.push(child);
+        assert.equal(child.castShadow, false, `${kind} mesh castShadow must be false`);
+        assert.equal(child.receiveShadow, false, `${kind} mesh receiveShadow must be false`);
+        assert.equal(child.userData.sharedLootAsset, true, `${kind} mesh must be tagged as sharedLootAsset`);
+        if (child.material instanceof THREE.MeshStandardMaterial) {
+          assert.equal(child.material.flatShading, true, `${kind} standard material must use flatShading`);
+        }
+      }
+    });
+    b.traverse((child) => {
+      if (child instanceof THREE.Mesh) meshesB.push(child);
+    });
+    assert.equal(meshesA.length, meshesB.length);
+    for (let i = 0; i < meshesA.length; i++) {
+      assert.strictEqual(meshesA[i].geometry, meshesB[i].geometry, `${kind} mesh ${i} must share cached geometry`);
+      assert.strictEqual(meshesA[i].material, meshesB[i].material, `${kind} mesh ${i} must share cached material`);
+    }
+  }
+
+  disposeLootAssetCache(cache);
+  assert.equal(cache.gemMaterials.size, 0);
+});
+
+test('Day/Night stage predicate and ultra-low-poly ambient critters (forest bird & dungeon scarab)', () => {
+  // Levels 0, 1, 2 are Daytime; Levels 3+ are Nighttime
+  assert.equal(isDaytimeStage(0), true);
+  assert.equal(isDaytimeStage(1), true);
+  assert.equal(isDaytimeStage(2), true);
+  assert.equal(isDaytimeStage(3), false);
+  assert.equal(isDaytimeStage(4), false);
+  assert.equal(isDaytimeStage(5), false);
+
+  // Critter gameplay constants
+  assert.equal(AMBIENT_CRITTER_XP_REWARD, 18);
+  assert.equal(AMBIENT_CRITTER_RESPAWN_SEC, 40.0);
+  assert.equal(AMBIENT_BIRD_HIT_RADIUS, 0.8);
+  assert.equal(AMBIENT_SCARAB_HIT_RADIUS, 0.75);
+  assert.equal(AMBIENT_BIRD_ZONE_COUNT, 3);
+  assert.equal(AMBIENT_SCARAB_ZONE_COUNT, 4);
+
+  const cache = createCritterAssetCache();
+  const birdA = buildForestBirdMesh(cache);
+  const birdB = buildForestBirdMesh(cache);
+  const scarabA = buildDungeonScarabMesh(cache);
+  const scarabB = buildDungeonScarabMesh(cache);
+
+  // Bird has animated left/right wing pivots, stays ultra-low-poly, shares geometries/materials, zero shadows/PointLights
+  assert.ok(birdA.leftWingPivot && birdA.rightWingPivot);
+  const birdStats = countGroupTriangles(birdA.group);
+  assert.ok(birdStats.meshes >= 10 && birdStats.triangles <= 260, `bird tris=${birdStats.triangles}`);
+
+  const birdMeshesA: THREE.Mesh[] = [];
+  const birdMeshesB: THREE.Mesh[] = [];
+  birdA.group.traverse((child) => {
+    assert.equal(child instanceof THREE.PointLight, false, 'bird must have zero PointLights');
+    if (child instanceof THREE.Mesh) {
+      birdMeshesA.push(child);
+      assert.equal(child.castShadow, false);
+      assert.equal(child.receiveShadow, false);
+      assert.equal(child.userData.sharedCritterAsset, true);
+      if (child.material instanceof THREE.MeshStandardMaterial) {
+        assert.equal(child.material.flatShading, true);
+      }
+    }
+  });
+  birdB.group.traverse((child) => {
+    if (child instanceof THREE.Mesh) birdMeshesB.push(child);
+  });
+  assert.equal(birdMeshesA.length, birdMeshesB.length);
+  for (let i = 0; i < birdMeshesA.length; i++) {
+    assert.strictEqual(birdMeshesA[i].geometry, birdMeshesB[i].geometry);
+    assert.strictEqual(birdMeshesA[i].material, birdMeshesB[i].material);
+  }
+
+  // Scarab has 6 leg pivots, glowing cyan-emerald eyes/runes, shares geometries/materials, zero shadows/PointLights
+  assert.equal(scarabA.legPivots.length, 6);
+  const scarabStats = countGroupTriangles(scarabA.group);
+  assert.ok(scarabStats.meshes >= 14 && scarabStats.triangles <= 300, `scarab tris=${scarabStats.triangles}`);
+
+  const scarabMeshesA: THREE.Mesh[] = [];
+  const scarabMeshesB: THREE.Mesh[] = [];
+  scarabA.group.traverse((child) => {
+    assert.equal(child instanceof THREE.PointLight, false, 'scarab must have zero PointLights');
+    if (child instanceof THREE.Mesh) {
+      scarabMeshesA.push(child);
+      assert.equal(child.castShadow, false);
+      assert.equal(child.receiveShadow, false);
+      assert.equal(child.userData.sharedCritterAsset, true);
+      if (child.material instanceof THREE.MeshStandardMaterial) {
+        assert.equal(child.material.flatShading, true);
+      }
+    }
+  });
+  scarabB.group.traverse((child) => {
+    if (child instanceof THREE.Mesh) scarabMeshesB.push(child);
+  });
+  assert.equal(scarabMeshesA.length, scarabMeshesB.length);
+  for (let i = 0; i < scarabMeshesA.length; i++) {
+    assert.strictEqual(scarabMeshesA[i].geometry, scarabMeshesB[i].geometry);
+    assert.strictEqual(scarabMeshesA[i].material, scarabMeshesB[i].material);
+  }
+
+  disposeCritterAssetCache(cache);
+});
+
+test('computeSafeGroundDropPosition places dropped items 2.4m ahead on floor y=0.12 and stops 0.55m before walls without clipping', () => {
+  assert.equal(DROP_TARGET_DISTANCE_M, 2.4);
+  assert.equal(DROP_WALL_BUFFER_M, 0.55);
+  assert.equal(DROP_FLOOR_Y, 0.12);
+  assert.equal(DROP_LOCAL_PICKUP_LOCK_SEC, 2.5);
+
+  // 1. Open space -> exact 2.4m forward along normalized XZ look direction, y = 0.12
+  const openPos = computeSafeGroundDropPosition(10, 20, 0, -5, []);
+  assert.ok(Math.abs(openPos.x - 10) < 0.01);
+  assert.ok(Math.abs(openPos.z - (20 - 2.4)) < 0.01);
+  assert.equal(openPos.y, 0.12);
+
+  // 2. Wall blocking 1.5m ahead (z in [-1.5, -3.5]) -> stops >= 0.55m in front of wall face (z >= -1.5 + 0.55 = -0.95)
+  const frontWall = [{ minX: -5, maxX: 5, minZ: -3.5, maxZ: -1.5 }];
+  const wallBlocked = computeSafeGroundDropPosition(0, 0, 0, -1, frontWall);
+  assert.equal(wallBlocked.y, 0.12);
+  assert.ok(
+    wallBlocked.z >= -1.5 + 0.54,
+    `Expected drop z >= -0.96 (0.55m buffer from wall maxZ=-1.5), got ${wallBlocked.z}`
+  );
+  assert.ok(wallBlocked.z <= 0.01, `Expected drop ahead of player (z <= 0), got ${wallBlocked.z}`);
+
+  // 3. Player hugging wall at 0.35m -> never clips inside wall, safely stays outside with buffer
+  const closeWall = [{ minX: 0.35, maxX: 2.35, minZ: -5, maxZ: 5 }];
+  const closeDrop = computeSafeGroundDropPosition(0, 0, 1, 0, closeWall);
+  assert.equal(closeDrop.y, 0.12);
+  assert.ok(
+    closeDrop.x <= 0.35 - 0.54,
+    `Expected drop x <= -0.19 (pushed out by 0.55m wall buffer), got ${closeDrop.x}`
+  );
+
+  // 4. Arena boundary clamp keeps drop inside arena floor
+  const arenaDrop = computeSafeGroundDropPosition(21.5, 0, 1, 0, [], 22.5);
+  assert.equal(arenaDrop.y, 0.12);
+  assert.ok(Math.hypot(arenaDrop.x, arenaDrop.z) <= 22.51);
+});
+
+
+
 
 

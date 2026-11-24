@@ -37,6 +37,10 @@ import {
   getSpellCooldownForLevel,
   getSpellHotkeyLabel,
   getSpellUpgradeCost,
+  getSpellUpgradeRequirements,
+  getSpellUpgradeResourceCounts,
+  canUpgradeSpell,
+  spendUpgradeRequirements,
   getEnemyTwoBallVolleyAngles,
   getDarkKiterVolleyAngles,
   getTeleportMaxRange,
@@ -48,6 +52,9 @@ import {
   LASER_TRAP_DAMAGE,
   LASER_TRAP_RESPAWN_SEC,
   matchVoiceSpell,
+  REAGENT_CATALOG,
+  getHealthPotionCraftStatus,
+  consumeHealthPotionIngredients,
   ReagentId,
   SPELLS,
   SPELL_ORDER,
@@ -707,39 +714,71 @@ test('Labyrinth Stages 1, 2, and 3 have 14, 18, and 24 floor traps, 5 Stage-2 & 
   assert.equal(segmentHitsWall(36, 80, 36, 55, s1.wallBoxes, 0.25), false);
 });
 
-test('Steeper upgrade and crafting costs require 8/16/24/32/42 for spells, 3-4 spell specialization surcharge, 4/7/11/16 for pets, and large recipes for staffs', () => {
+test('Two-tier spell upgrade economy (Lv1-3 common-only without surcharge, Lv4-6 rare+trophies with +50% specialization after 3+ Lv4+ spells), 4/7/11/16 for pets, and large recipes for staffs', () => {
   assert.equal(MAX_SPELL_LEVEL, 6);
-  assert.equal(MAX_CORE_SPECIALIZED_SPELLS, 4);
-  assert.equal(EXTRA_SPELL_SPECIALIZATION_SURCHARGE, 6);
-  assert.equal(getSpellUpgradeCost(1).totalResources, 8);
-  assert.equal(getSpellUpgradeCost(2).totalResources, 16);
-  assert.equal(getSpellUpgradeCost(2).minFlyingReagents, 1);
-  assert.equal(getSpellUpgradeCost(3).totalResources, 24);
-  assert.equal(getSpellUpgradeCost(3).minEliteReagents, 1);
-  assert.equal(getSpellUpgradeCost(4).totalResources, 32);
-  assert.equal(getSpellUpgradeCost(5).totalResources, 42);
-  assert.equal(getSpellUpgradeCost(5).minElementalReagents, 3);
+  assert.equal(MAX_CORE_SPECIALIZED_SPELLS, 3);
 
-  // Verify upgrading a 5th spell beyond 4 specialized spells adds specializationSurcharge (+6 resources per extra spell)
-  const fourUpgradedLevels: Partial<Record<SpellId, number>> = {
-    incendio: 3,
-    glacius: 2,
-    expelliarmus: 2,
-    stupefy: 2,
-    teleport: 1,
+  // Base curve without specialization surcharge
+  const req1 = getSpellUpgradeRequirements('incendio', 1);
+  const req2 = getSpellUpgradeRequirements('incendio', 2);
+  const req3 = getSpellUpgradeRequirements('incendio', 3);
+  const req4 = getSpellUpgradeRequirements('incendio', 4);
+  const req5 = getSpellUpgradeRequirements('incendio', 5);
+  assert.deepEqual({ c: req1.common, r: req1.rare, t: req1.trophy }, { c: 2, r: 0, t: 0 });
+  assert.deepEqual({ c: req2.common, r: req2.rare, t: req2.trophy }, { c: 5, r: 0, t: 0 });
+  assert.deepEqual({ c: req3.common, r: req3.rare, t: req3.trophy }, { c: 10, r: 4, t: 0 });
+  assert.deepEqual({ c: req4.common, r: req4.rare, t: req4.trophy }, { c: 16, r: 8, t: 1 });
+  assert.deepEqual({ c: req5.common, r: req5.rare, t: req5.trophy }, { c: 25, r: 14, t: 3 });
+
+  // With 3+ spells already at Lv 4+:
+  // - Lv 1->2 and Lv 2->3 STILL have 0% surcharge on EVERY remaining spell
+  // - Core 3 spells upgrading from 4->5 / 5->6 (only 2 other Lv4+ spells) have 0% surcharge
+  // - Any 4th+ spell pushing to Lv 4, 5, 6 incurs +50% surcharge (ceil) on common & rare (not trophy)
+  const threeCoreHighSpells: Partial<Record<SpellId, number>> = {
+    incendio: 4,
+    glacius: 5,
+    expelliarmus: 6,
+    stupefy: 1,
+    teleport: 3,
+    wingardium: 4,
   };
-  assert.equal(
-    getSpellUpgradeCost(1, fourUpgradedLevels, 'incendio').totalResources,
-    8
-  );
-  assert.equal(
-    getSpellUpgradeCost(1, fourUpgradedLevels, 'teleport').totalResources,
-    8 + EXTRA_SPELL_SPECIALIZATION_SURCHARGE
-  );
-  assert.equal(
-    getSpellUpgradeCost(1, fourUpgradedLevels, 'teleport').label,
-    '14 ресурсов'
-  );
+  // Even with 4 high spells, Lv 1->2 and Lv 2->3 are completely surcharge-free!
+  const freeLv1 = getSpellUpgradeRequirements('stupefy', 1, threeCoreHighSpells);
+  const freeLv2 = getSpellUpgradeRequirements('stupefy', 2, threeCoreHighSpells);
+  assert.equal(freeLv1.specializationSurchargePercent, 0);
+  assert.equal(freeLv1.common, 2);
+  assert.equal(freeLv2.specializationSurchargePercent, 0);
+  assert.equal(freeLv2.common, 5);
+
+  // Core spell when exactly 3 spells total are Lv4+ (so only 2 OTHER spells are Lv4+) has 0% surcharge
+  const exactlyThreeCore: Partial<Record<SpellId, number>> = {
+    incendio: 4,
+    glacius: 5,
+    expelliarmus: 6,
+    teleport: 3,
+  };
+  const core4to5 = getSpellUpgradeRequirements('incendio', 4, exactlyThreeCore);
+  assert.equal(core4to5.specializationSurchargePercent, 0);
+  assert.equal(core4to5.common, 16);
+  assert.equal(core4to5.rare, 8);
+  assert.equal(core4to5.trophy, 1);
+
+  // 4th spell pushing into Lv 4, 5, 6 gets +50% surcharge (rounded up) on common & rare
+  const fourthTo4 = getSpellUpgradeRequirements('teleport', 3, exactlyThreeCore);
+  const fourthTo5 = getSpellUpgradeRequirements('teleport', 4, exactlyThreeCore);
+  const fourthTo6 = getSpellUpgradeRequirements('teleport', 5, exactlyThreeCore);
+  assert.equal(fourthTo4.specializationSurchargePercent, 50);
+  assert.equal(fourthTo4.common, Math.ceil(10 * 1.5)); // 15
+  assert.equal(fourthTo4.rare, Math.ceil(4 * 1.5)); // 6
+  assert.equal(fourthTo4.trophy, 0);
+  assert.equal(fourthTo5.specializationSurchargePercent, 50);
+  assert.equal(fourthTo5.common, Math.ceil(16 * 1.5)); // 24
+  assert.equal(fourthTo5.rare, Math.ceil(8 * 1.5)); // 12
+  assert.equal(fourthTo5.trophy, 1);
+  assert.equal(fourthTo6.specializationSurchargePercent, 50);
+  assert.equal(fourthTo6.common, Math.ceil(25 * 1.5)); // 38
+  assert.equal(fourthTo6.rare, Math.ceil(14 * 1.5)); // 21
+  assert.equal(fourthTo6.trophy, 3);
 
   // Verify 2-ball enemy volleys always include 0 (dead-center) + 1 side angle so standing still gets hit
   assert.deepEqual(getEnemyTwoBallVolleyAngles(0, 0.2), [0, 0.2]);
@@ -770,9 +809,13 @@ test('Steeper upgrade and crafting costs require 8/16/24/32/42 for spells, 3-4 s
     fire_essence: 3,
     water_essence: 3,
     earth_essence: 3,
+    bird_meat: 0,
+    scarab_meat: 0,
   };
 
-  // Raw cooking meats are excluded from getTotalReagentCount
+  // Raw cooking meats are excluded from getSpellUpgradeResourceCounts & getTotalReagentCount
+  const counts = getSpellUpgradeResourceCounts(inv);
+  assert.deepEqual(counts, { common: 30, rare: 28, trophy: 13 });
   assert.equal(
     getTotalReagentCount({
       ...inv,
@@ -784,13 +827,14 @@ test('Steeper upgrade and crafting costs require 8/16/24/32/42 for spells, 3-4 s
     getTotalReagentCount(inv)
   );
 
-  assert.equal(canAffordSpellUpgrade(1, inv), true);
-  const afterLv2 = consumeSpellUpgradeCost(1, inv);
-  assert.equal(afterLv2.mandrake_root, 4);
+  assert.equal(canUpgradeSpell('incendio', 1, inv), true);
+  const afterLv2 = spendUpgradeRequirements(inv, req1);
+  assert.equal(afterLv2.mandrake_root, 10);
+  assert.deepEqual(getSpellUpgradeResourceCounts(afterLv2), { common: 28, rare: 28, trophy: 13 });
 
   assert.equal(canAffordPetTrainingStep(1, afterLv2), true);
   const afterPetStep = consumePetTrainingStepCost(1, afterLv2);
-  assert.equal(afterPetStep.mandrake_root, 0);
+  assert.equal(afterPetStep.mandrake_root, 6);
 
   // Verify 4th and 5th staffs require boar_tusk (Клык лютого кабана)
   assert.equal(EQUIPMENT_CATALOG.staff_frost_dragon.recipe.boar_tusk, 4);
@@ -809,8 +853,14 @@ test('Steeper upgrade and crafting costs require 8/16/24/32/42 for spells, 3-4 s
   assert.equal(craftRes.updatedInventory.boar_tusk, 0);
   assert.ok(craftRes.updatedOwned.includes('staff_frost_dragon'));
 
-  // Verify Level 6 spell upgrade requires elemental essences and unlocks SPELL_LEVEL_6_EFFECTS
-  assert.equal(canAffordSpellUpgrade(5, inv), true);
+  // Verify Level 6 spell upgrade requires common + rare + trophies and unlocks SPELL_LEVEL_6_EFFECTS
+  assert.equal(canUpgradeSpell('incendio', 5, inv), true);
+  const afterLv6 = spendUpgradeRequirements(inv, req5);
+  assert.deepEqual(getSpellUpgradeResourceCounts(afterLv6), {
+    common: counts.common - 25,
+    rare: counts.rare - 14,
+    trophy: counts.trophy - 3,
+  });
   for (const spellId of SPELL_ORDER) {
     assert.ok(SPELL_LEVEL_6_EFFECTS[spellId].length > 0);
   }
@@ -851,6 +901,8 @@ test('47 categorized quests (including Stage 0 tutorial + combo quests, Stage 3-
     fire_essence: 0,
     water_essence: 0,
     earth_essence: 0,
+    bird_meat: 0,
+    scarab_meat: 0,
   };
 
   const step1 = advanceQuestProgress(INITIAL_QUESTS, [{ type: 'cast_any', amount: 11 }]);
@@ -1302,6 +1354,8 @@ test('Sequential Wave Spike Trap Zones (Stage 2: [3,3], Stage 3: [4,4,4], Stage 
     fire_essence: 0,
     water_essence: 0,
     earth_essence: 0,
+    bird_meat: 0,
+    scarab_meat: 0,
   };
   assert.equal(canCraftArtifact('robe_1', inv), true);
   const crafted = craftArtifactItem('robe_1', inv, []);
@@ -2202,62 +2256,72 @@ test('Rare resources protected below Lv3/Lv5 in spell upgrades, Lv6 Elemental Al
     fire_essence: 0,
     water_essence: 0,
     earth_essence: 0,
+    bird_meat: 0,
+    scarab_meat: 0,
   };
 
-  // Below Level 3 (Lv1->2, Lv2->3): essences, boar_tusk, dark_core_shard, ice_dragon_scale cannot be spent
-  const rareOnlyInv: Record<ReagentId, number> = {
+  // 1. Rare/elite resources & trophies are NEVER spent on Lv 1->3 (and cannot substitute for missing common resources)
+  const rareAndTrophyOnlyInv: Record<ReagentId, number> = {
     ...emptyInv,
-    ancient_wood: 6,
-    boar_tusk: 10,
-    dark_core_shard: 10,
-    ice_dragon_scale: 10,
-    fire_essence: 10,
-    water_essence: 10,
-    earth_essence: 10,
-  };
-  assert.equal(canAffordSpellUpgrade(1, rareOnlyInv), false);
-  assert.equal(canAffordSpellUpgrade(2, { ...rareOnlyInv, gargoyle_heart: 2 }), false);
-
-  // With 8 common reagents + protected rares, Lv1->2 spends ONLY common reagents and leaves rare resources untouched
-  const mixedLv1Inv: Record<ReagentId, number> = {
-    ...rareOnlyInv,
-    ancient_wood: 5,
-    mandrake_root: 3,
-  };
-  assert.equal(canAffordSpellUpgrade(1, mixedLv1Inv), true);
-  const afterLv1 = consumeSpellUpgradeCost(1, mixedLv1Inv);
-  assert.equal(afterLv1.ancient_wood, 0);
-  assert.equal(afterLv1.mandrake_root, 0);
-  assert.equal(afterLv1.boar_tusk, 10);
-  assert.equal(afterLv1.dark_core_shard, 10);
-  assert.equal(afterLv1.ice_dragon_scale, 10);
-  assert.equal(afterLv1.fire_essence, 10);
-
-  // Below Level 5 (Lv3->4, Lv4->5): essences are protected and cannot substitute for missing common/elite reagents
-  const lv3OnlyEssenceInv: Record<ReagentId, number> = {
-    ...emptyInv,
-    ancient_wood: 10,
-    gargoyle_heart: 2,
-    dark_core_shard: 1,
-    fire_essence: 20,
-    water_essence: 20,
-    earth_essence: 20,
-  };
-  assert.equal(canAffordSpellUpgrade(3, lv3OnlyEssenceInv), false);
-  const lv4ExactInv: Record<ReagentId, number> = {
-    ...emptyInv,
-    ancient_wood: 27,
-    gargoyle_heart: 3,
-    dark_core_shard: 2,
+    ancient_wood: 1, // < 2 common required for Lv 1->2
+    boar_tusk: 5,
+    dark_core_shard: 5,
+    ice_dragon_scale: 5,
     fire_essence: 5,
     water_essence: 5,
     earth_essence: 5,
+    gargoyle_heart: 4,
+    harpy_feather: 4,
   };
-  assert.equal(canAffordSpellUpgrade(4, lv4ExactInv), true);
-  const afterLv4 = consumeSpellUpgradeCost(4, lv4ExactInv);
-  assert.equal(afterLv4.fire_essence, 5);
-  assert.equal(afterLv4.water_essence, 5);
-  assert.equal(afterLv4.earth_essence, 5);
+  const rareCounts = getSpellUpgradeResourceCounts(rareAndTrophyOnlyInv);
+  assert.deepEqual(rareCounts, { common: 1, rare: 30, trophy: 8 });
+  assert.equal(canUpgradeSpell('stupefy', 1, rareAndTrophyOnlyInv), false);
+  assert.equal(canUpgradeSpell('stupefy', 2, rareAndTrophyOnlyInv), false);
+
+  // 2. With sufficient common resources, Lv 1->2 and Lv 2->3 spend ONLY common reagents and leave rare/trophies 100% untouched
+  const mixedTier1Inv: Record<ReagentId, number> = {
+    ...rareAndTrophyOnlyInv,
+    mandrake_root: 4,
+    ancient_wood: 3, // total common = 7 (2 for Lv1->2 + 5 for Lv2->3)
+  };
+  assert.equal(canUpgradeSpell('stupefy', 1, mixedTier1Inv), true);
+  const afterStupefyLv2 = spendUpgradeRequirements(
+    mixedTier1Inv,
+    getSpellUpgradeRequirements('stupefy', 1)
+  );
+  assert.equal(canUpgradeSpell('stupefy', 2, afterStupefyLv2), true);
+  const afterStupefyLv3 = spendUpgradeRequirements(
+    afterStupefyLv2,
+    getSpellUpgradeRequirements('stupefy', 2)
+  );
+  assert.deepEqual(getSpellUpgradeResourceCounts(afterStupefyLv3), {
+    common: 0,
+    rare: 30,
+    trophy: 8,
+  });
+  assert.equal(afterStupefyLv3.boar_tusk, 5);
+  assert.equal(afterStupefyLv3.fire_essence, 5);
+  assert.equal(afterStupefyLv3.gargoyle_heart, 4);
+
+  // 3. Exact 1:1 parity between UI requirements check (counts >= req per category) and canUpgradeSpell
+  const lv5PartialInv: Record<ReagentId, number> = {
+    ...emptyInv,
+    ancient_wood: 16,
+    dark_core_shard: 8,
+    gargoyle_heart: 0, // missing the 1 trophy for Lv 4->5
+  };
+  const lv4to5Req = getSpellUpgradeRequirements('incendio', 4);
+  const lv5PartialCounts = getSpellUpgradeResourceCounts(lv5PartialInv);
+  assert.equal(lv5PartialCounts.common >= lv4to5Req.common, true);
+  assert.equal(lv5PartialCounts.rare >= lv4to5Req.rare, true);
+  assert.equal(lv5PartialCounts.trophy >= lv4to5Req.trophy, false);
+  assert.equal(canUpgradeSpell('incendio', 4, lv5PartialInv), false);
+
+  const lv5ReadyInv: Record<ReagentId, number> = { ...lv5PartialInv, gargoyle_heart: 1 };
+  assert.equal(canUpgradeSpell('incendio', 4, lv5ReadyInv), true);
+  const afterLv5 = spendUpgradeRequirements(lv5ReadyInv, lv4to5Req);
+  assert.deepEqual(getSpellUpgradeResourceCounts(afterLv5), { common: 0, rare: 0, trophy: 0 });
+  assert.equal(canUpgradeSpell('incendio', 6, { ...emptyInv, ancient_wood: 99, dark_core_shard: 99, gargoyle_heart: 99 }), false);
 
   // Level 6 Elemental Ally clamps to MAX_SPELL_LEVEL (6) rather than 5
   const allyLv5 = calculateElementalAllyStats('snowman', 100, 5);
@@ -2453,6 +2517,82 @@ test('Enemy combat fixes: Stone Crusher boulder, Wild Boar rush, Cave Bear fear 
     'Скелет-Молотобоец'
   );
 });
+
+test('Ambient critter reagents (bird_meat & scarab_meat) and expanded Health Potion recipe (wood + mandrake/bird/scarab)', () => {
+  assert.equal(REAGENT_CATALOG.bird_meat.name, 'Мясо птицы');
+  assert.equal(REAGENT_CATALOG.bird_meat.icon, '🐦');
+  assert.equal(REAGENT_CATALOG.scarab_meat.name, 'Скарабей');
+  assert.equal(REAGENT_CATALOG.scarab_meat.icon, '🪲');
+
+  const defInv = createDefaultCharacterProfile('u1', 'Маг', 'c_hp_test').reagentInventory;
+  assert.equal(defInv.bird_meat, 0);
+  assert.equal(defInv.scarab_meat, 0);
+
+  const zeroInv: Record<ReagentId, number> = {
+    ancient_wood: 0,
+    mandrake_root: 0,
+    rat_hair: 0,
+    rat_meat: 0,
+    bat_meat: 0,
+    boar_meat: 0,
+    bear_meat: 0,
+    boar_tusk: 0,
+    gargoyle_heart: 0,
+    harpy_feather: 0,
+    dark_core_shard: 0,
+    ice_dragon_scale: 0,
+    fire_essence: 0,
+    water_essence: 0,
+    earth_essence: 0,
+    bird_meat: 0,
+    scarab_meat: 0,
+  };
+
+  // Missing ancient_wood -> cannot craft even with bird_meat/scarab_meat/mandrake_root
+  const noWood = { ...zeroInv, ancient_wood: 0, bird_meat: 2, scarab_meat: 2, mandrake_root: 2 };
+  assert.equal(getHealthPotionCraftStatus(noWood).canCraft, false);
+  assert.equal(consumeHealthPotionIngredients(noWood).success, false);
+
+  // Has wood but no valid second ingredient -> cannot craft
+  const onlyWood = { ...zeroInv, ancient_wood: 3, rat_meat: 5 };
+  assert.equal(getHealthPotionCraftStatus(onlyWood).canCraft, false);
+  assert.equal(consumeHealthPotionIngredients(onlyWood).success, false);
+
+  // Wood + bird_meat -> crafts and prefers bird_meat over mandrake_root
+  const withBirdAndMandrake = { ...zeroInv, ancient_wood: 2, bird_meat: 1, mandrake_root: 2 };
+  const statusBird = getHealthPotionCraftStatus(withBirdAndMandrake);
+  assert.equal(statusBird.canCraft, true);
+  assert.equal(statusBird.chosenSecondIngredient, 'bird_meat');
+  assert.equal(statusBird.secondIngredientTotal, 3);
+  const resBird = consumeHealthPotionIngredients(withBirdAndMandrake);
+  assert.equal(resBird.success, true);
+  assert.equal(resBird.consumedSecond, 'bird_meat');
+  assert.equal(resBird.updatedInventory.ancient_wood, 1);
+  assert.equal(resBird.updatedInventory.bird_meat, 0);
+  assert.equal(resBird.updatedInventory.mandrake_root, 2);
+
+  // Wood + scarab_meat -> crafts and prefers scarab_meat over mandrake_root
+  const withScarabAndMandrake = { ...zeroInv, ancient_wood: 1, scarab_meat: 1, mandrake_root: 3 };
+  const resScarab = consumeHealthPotionIngredients(withScarabAndMandrake);
+  assert.equal(resScarab.success, true);
+  assert.equal(resScarab.consumedSecond, 'scarab_meat');
+  assert.equal(resScarab.updatedInventory.ancient_wood, 0);
+  assert.equal(resScarab.updatedInventory.scarab_meat, 0);
+  assert.equal(resScarab.updatedInventory.mandrake_root, 3);
+
+  // Wood + mandrake_root fallback still works
+  const withMandrakeOnly = { ...zeroInv, ancient_wood: 1, mandrake_root: 1 };
+  const resMandrake = consumeHealthPotionIngredients(withMandrakeOnly);
+  assert.equal(resMandrake.success, true);
+  assert.equal(resMandrake.consumedSecond, 'mandrake_root');
+  assert.equal(resMandrake.updatedInventory.ancient_wood, 0);
+  assert.equal(resMandrake.updatedInventory.mandrake_root, 0);
+
+  // bird_meat & scarab_meat are never consumed as spell upgrade resources
+  const critterOnly = { ...zeroInv, bird_meat: 25, scarab_meat: 25 };
+  assert.deepEqual(getSpellUpgradeResourceCounts(critterOnly), { common: 0, rare: 0, trophy: 0 });
+});
+
 
 
 

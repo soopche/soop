@@ -39,7 +39,9 @@ export type ReagentId =
   | 'ice_dragon_scale'
   | 'fire_essence'
   | 'water_essence'
-  | 'earth_essence';
+  | 'earth_essence'
+  | 'bird_meat'
+  | 'scarab_meat';
 
 export type QuestCategory = 'combat' | 'magic' | 'survival' | 'exploration';
 
@@ -230,6 +232,7 @@ export interface Point2D {
 export interface ReagentDef {
   id: ReagentId;
   name: string;
+  icon?: string;
   sourceHint: string;
   spellInfusionBonus: string;
   powerMultiplier: number;
@@ -541,8 +544,9 @@ export const REAGENTS: Record<ReagentId, ReagentDef> = {
   ancient_wood: {
     id: 'ancient_wood',
     name: 'Дрова древнего тиса',
-    sourceHint: 'Сбор с вековых деревьев [E] · 3 шт. для костра [C]',
-    spellInfusionBonus: 'Создание костра [C], прокачка чар и посохов',
+    icon: '🪵',
+    sourceHint: 'Сбор с вековых деревьев [E] · Костёр [C], зелье лечения (+ Мандрагора/Птица/Скарабей)',
+    spellInfusionBonus: 'Создание костра [C], зелье лечения, прокачка чар и посохов',
     powerMultiplier: 1.15,
     manaDiscount: 0,
     color: '#d97706',
@@ -550,8 +554,9 @@ export const REAGENTS: Record<ReagentId, ReagentDef> = {
   mandrake_root: {
     id: 'mandrake_root',
     name: 'Корень мандрагоры',
-    sourceHint: 'Сбор светящихся трав [E] · Варка зелий у костра',
-    spellInfusionBonus: 'Варка зелий здоровья и маны (10–50 ед.) у костра',
+    icon: '🌿',
+    sourceHint: 'Сбор светящихся трав [E] · Зелье лечения (с Деревом) и зелье маны у костра',
+    spellInfusionBonus: 'Варка зелий здоровья (с Деревом) и маны (10–50 ед.) у костра',
     powerMultiplier: 1.2,
     manaDiscount: 0,
     color: '#22c55e',
@@ -673,7 +678,29 @@ export const REAGENTS: Record<ReagentId, ReagentDef> = {
     manaDiscount: 0,
     color: '#a3e635',
   },
+  bird_meat: {
+    id: 'bird_meat',
+    name: 'Мясо птицы',
+    icon: '🐦',
+    sourceHint: 'Добывается с быстрых дневных птиц (уровни 0–2). Подходит для крафта зелья лечения с деревом.',
+    spellInfusionBonus: 'Крафт зелья лечения у костра с 1 Деревом',
+    powerMultiplier: 1.15,
+    manaDiscount: 0,
+    color: '#ea580c',
+  },
+  scarab_meat: {
+    id: 'scarab_meat',
+    name: 'Скарабей',
+    icon: '🪲',
+    sourceHint: 'Добывается с тёмных жуков на стенах ночью (уровни 3+). Подходит для крафта зелья лечения с деревом.',
+    spellInfusionBonus: 'Крафт зелья лечения у костра с 1 Деревом',
+    powerMultiplier: 1.2,
+    manaDiscount: 0,
+    color: '#6366f1',
+  },
 };
+
+export const REAGENT_CATALOG: Record<ReagentId, ReagentDef> = REAGENTS;
 
 export const EQUIPMENT_CATALOG: Record<EquipmentId, EquipmentDef> = {
   wand_ollivander: {
@@ -5828,20 +5855,79 @@ export const CRAFTING_RESOURCE_IDS: ReagentId[] = [
   'earth_essence',
 ];
 
-export const MAX_CORE_SPECIALIZED_SPELLS = 4; // Игроку рекомендуется выбрать 3–4 основные способности
-export const EXTRA_SPELL_SPECIALIZATION_SURCHARGE = 6; // +6 ресурсов за каждую прокачанную способность сверх 4 основных
+export const MAX_CORE_SPECIALIZED_SPELLS = 3; // До 3 заклинаний Ур. 4+ без наценки специализации
+export const HIGH_LEVEL_SPECIALIZATION_SURCHARGE_PERCENT = 50; // +50% к обычным и редким реагентам для 4-го+ заклинания на Ур. 4–6
+export const EXTRA_SPELL_SPECIALIZATION_SURCHARGE = 6; // Legacy constant kept for compatibility
 export const BASIC_RESOURCE_MOB_DROP_CHANCE = 0.35; // 35% шанс выпадения базового ресурса (Волос крысы и др.) с обычных мобов
 
 /**
- * Total count of magical crafting resources currently in the player's inventory
- * (excludes raw cooking meats `rat_meat`, `bat_meat`, `boar_meat`, `bear_meat`).
+ * Disjoint crafting resource categories for spell upgrades (raw cooking meats are excluded):
+ * 1. Common (basic craft): mandrake_root, ancient_wood, rat_hair
+ * 2. Rare / Elite & Elemental Essences: boar_tusk, dark_core_shard, ice_dragon_scale, fire_essence, water_essence, earth_essence
+ * 3. Floor-4 / Sky Endgame Trophies: gargoyle_heart, harpy_feather
  */
-export function getTotalReagentCount(inventory: Record<ReagentId, number>): number {
+export const COMMON_UPGRADE_REAGENTS: ReagentId[] = [
+  'mandrake_root',
+  'ancient_wood',
+  'rat_hair',
+];
+
+export const RARE_UPGRADE_REAGENTS: ReagentId[] = [
+  'boar_tusk',
+  'dark_core_shard',
+  'ice_dragon_scale',
+  'fire_essence',
+  'water_essence',
+  'earth_essence',
+];
+
+export const TROPHY_UPGRADE_REAGENTS: ReagentId[] = [
+  'gargoyle_heart',
+  'harpy_feather',
+];
+
+export const SPELL_UPGRADE_SPEND_ORDER: ReagentId[] = [
+  ...COMMON_UPGRADE_REAGENTS,
+  ...RARE_UPGRADE_REAGENTS,
+  ...TROPHY_UPGRADE_REAGENTS,
+];
+
+export interface SpellUpgradeResourceCounts {
+  common: number;
+  rare: number;
+  trophy: number;
+}
+
+function sumReagentGroup(
+  inventory: Partial<Record<ReagentId, number>>,
+  ids: readonly ReagentId[]
+): number {
   let sum = 0;
-  for (const k of CRAFTING_RESOURCE_IDS) {
-    sum += inventory[k] || 0;
+  for (const k of ids) {
+    sum += Math.max(0, Math.floor(inventory[k] || 0));
   }
   return sum;
+}
+
+/**
+ * Returns categorized crafting resource balances (common / rare / trophy), excluding raw meats.
+ */
+export function getSpellUpgradeResourceCounts(
+  inventory: Partial<Record<ReagentId, number>>
+): SpellUpgradeResourceCounts {
+  return {
+    common: sumReagentGroup(inventory, COMMON_UPGRADE_REAGENTS),
+    rare: sumReagentGroup(inventory, RARE_UPGRADE_REAGENTS),
+    trophy: sumReagentGroup(inventory, TROPHY_UPGRADE_REAGENTS),
+  };
+}
+
+/**
+ * Total count of magical crafting resources across all 3 categories (used by pet training & inventory summary).
+ */
+export function getTotalReagentCount(inventory: Record<ReagentId, number>): number {
+  const c = getSpellUpgradeResourceCounts(inventory);
+  return c.common + c.rare + c.trophy;
 }
 
 /**
@@ -5863,20 +5949,199 @@ export function countUpgradedSpells(
 }
 
 /**
- * Steeper Progressive Spell Upgrade Cost (Levels 1 -> 6) + 3–4 Spell Specialization Scaling:
- * - L1 -> L2: 8 ресурсов
- * - L2 -> L3: 16 ресурсов (в т.ч. минимум 1 трофей неба: Сердце Горгульи или Перо Гарпии)
- * - L3 -> L4 (Открывает 2 снаряда!): 24 ресурса (в т.ч. минимум 2 трофея неба и 1 ядро/чешуя)
- * - L4 -> L5 (КД 3.0с!): 32 ресурса (в т.ч. минимум 3 трофея неба и 2 редких ядра/чешуи)
- * - L5 -> L6 (Пробуждение Стихий 6 ур.!): 42 ресурса (в т.ч. минимум 3 эссенции стихий 4-го уровня и 2 ядра/чешуи)
- * - Если у игрока уже прокачано 4 способности (Ур. 2+), прокачка 5-й и следующих способностей стоит на +6 ресурсов дороже за каждую лишнюю способность!
+ * Counts how many OTHER spells are already at Level 4 or higher (`level >= 4`).
+ */
+export function countHighLevelSpells(
+  allSpells?: Partial<Record<SpellId, number>>,
+  excludeSpellId?: SpellId
+): number {
+  if (!allSpells) return 0;
+  let count = 0;
+  for (const spId of SPELL_ORDER) {
+    if (excludeSpellId && spId === excludeSpellId) continue;
+    if ((allSpells[spId] || 1) >= 4) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+export interface SpellUpgradeRequirements {
+  spellId: SpellId;
+  currentLevel: number;
+  targetLevel: number;
+  isMaxLevel: boolean;
+  common: number;
+  rare: number;
+  trophy: number;
+  baseCommon: number;
+  baseRare: number;
+  baseTrophy: number;
+  specializationSurchargePercent: number; // 0 or 50 (only on Lv 4, 5, 6 when 3+ other spells are Lv 4+)
+  highLevelSpellCount: number;
+  label: string;
+}
+
+function buildRequirementsLabel(common: number, rare: number, trophy: number): string {
+  const parts: string[] = [];
+  if (common > 0) parts.push(`${common} обычн.`);
+  if (rare > 0) parts.push(`${rare} редк.`);
+  if (trophy > 0) parts.push(`${trophy} троф.`);
+  return parts.join(' + ');
+}
+
+/**
+ * Single Source of Truth for two-tier spell upgrade requirements:
+ * - Tier 1 (Lv 1->2, Lv 2->3): Accessible for ALL spells, zero specialization surcharge, ONLY common reagents:
+ *   * Lv 1 -> 2: 2 common
+ *   * Lv 2 -> 3: 5 common
+ * - Tier 2 (Lv 3->4, Lv 4->5, Lv 5->6): True endgame scaling with rare/elite & Floor-4/Sky trophies:
+ *   * Lv 3 -> 4: 10 common + 4 rare
+ *   * Lv 4 -> 5: 16 common + 8 rare + 1 trophy
+ *   * Lv 5 -> 6: 25 common + 14 rare + 3 trophies
+ * - Specialization Surcharge (ONLY on Lv 4, 5, 6):
+ *   If player already has 3+ other spells at Lv 4+, common and rare requirements increase by +50% (rounded up).
+ */
+export function getSpellUpgradeRequirements(
+  spellId: SpellId,
+  currentLevel: number,
+  allSpells?: Partial<Record<SpellId, number>>
+): SpellUpgradeRequirements {
+  const clampedLevel = Math.max(1, Math.floor(currentLevel || 1));
+  if (clampedLevel >= MAX_SPELL_LEVEL) {
+    return {
+      spellId,
+      currentLevel: MAX_SPELL_LEVEL,
+      targetLevel: MAX_SPELL_LEVEL,
+      isMaxLevel: true,
+      common: 0,
+      rare: 0,
+      trophy: 0,
+      baseCommon: 0,
+      baseRare: 0,
+      baseTrophy: 0,
+      specializationSurchargePercent: 0,
+      highLevelSpellCount: countHighLevelSpells(allSpells, spellId),
+      label: 'Макс. уровень',
+    };
+  }
+
+  const targetLevel = clampedLevel + 1;
+  let baseCommon = 2;
+  let baseRare = 0;
+  let baseTrophy = 0;
+
+  if (clampedLevel === 1) {
+    baseCommon = 2;
+  } else if (clampedLevel === 2) {
+    baseCommon = 5;
+  } else if (clampedLevel === 3) {
+    baseCommon = 10;
+    baseRare = 4;
+  } else if (clampedLevel === 4) {
+    baseCommon = 16;
+    baseRare = 8;
+    baseTrophy = 1;
+  } else {
+    baseCommon = 25;
+    baseRare = 14;
+    baseTrophy = 3;
+  }
+
+  const highLevelSpellCount = countHighLevelSpells(allSpells, spellId);
+  const appliesSurcharge =
+    targetLevel >= 4 && highLevelSpellCount >= MAX_CORE_SPECIALIZED_SPELLS;
+  const specializationSurchargePercent = appliesSurcharge
+    ? HIGH_LEVEL_SPECIALIZATION_SURCHARGE_PERCENT
+    : 0;
+
+  const mult = 1 + specializationSurchargePercent / 100;
+  const common = appliesSurcharge ? Math.ceil(baseCommon * mult) : baseCommon;
+  const rare = appliesSurcharge ? Math.ceil(baseRare * mult) : baseRare;
+  const trophy = baseTrophy;
+
+  return {
+    spellId,
+    currentLevel: clampedLevel,
+    targetLevel,
+    isMaxLevel: false,
+    common,
+    rare,
+    trophy,
+    baseCommon,
+    baseRare,
+    baseTrophy,
+    specializationSurchargePercent,
+    highLevelSpellCount,
+    label: buildRequirementsLabel(common, rare, trophy),
+  };
+}
+
+/**
+ * Single Source of Truth check for whether a spell can be upgraded.
+ * Matches UI requirement breakdown and `spendUpgradeRequirements` 1:1.
+ */
+export function canUpgradeSpell(
+  spellId: SpellId,
+  currentLevel: number,
+  inventory: Partial<Record<ReagentId, number>>,
+  allSpells?: Partial<Record<SpellId, number>>
+): boolean {
+  const req = getSpellUpgradeRequirements(spellId, currentLevel, allSpells);
+  if (req.isMaxLevel) return false;
+  const counts = getSpellUpgradeResourceCounts(inventory);
+  return (
+    counts.common >= req.common &&
+    counts.rare >= req.rare &&
+    counts.trophy >= req.trophy
+  );
+}
+
+function deductFromCategory(
+  next: Record<ReagentId, number>,
+  ids: readonly ReagentId[],
+  amount: number
+) {
+  let remaining = Math.max(0, Math.floor(amount));
+  for (const rId of ids) {
+    if (remaining <= 0) break;
+    const avail = Math.max(0, Math.floor(next[rId] || 0));
+    if (avail <= 0) continue;
+    const take = Math.min(avail, remaining);
+    next[rId] = avail - take;
+    remaining -= take;
+  }
+}
+
+/**
+ * Strictly deducts each category ONLY from its own disjoint reagent pool:
+ * - `req.common` ONLY from COMMON_UPGRADE_REAGENTS (never touches rare or trophy!)
+ * - `req.rare` ONLY from RARE_UPGRADE_REAGENTS
+ * - `req.trophy` ONLY from TROPHY_UPGRADE_REAGENTS
+ */
+export function spendUpgradeRequirements(
+  inventory: Record<ReagentId, number>,
+  req: Pick<SpellUpgradeRequirements, 'common' | 'rare' | 'trophy'>
+): Record<ReagentId, number> {
+  const next = { ...inventory };
+  if (req.common > 0) deductFromCategory(next, COMMON_UPGRADE_REAGENTS, req.common);
+  if (req.rare > 0) deductFromCategory(next, RARE_UPGRADE_REAGENTS, req.rare);
+  if (req.trophy > 0) deductFromCategory(next, TROPHY_UPGRADE_REAGENTS, req.trophy);
+  return next;
+}
+
+/**
+ * Compatibility wrapper returning legacy fields derived from `getSpellUpgradeRequirements`.
  */
 export function getSpellUpgradeCost(
   currentLevel: number,
   spellLevels?: Partial<Record<SpellId, number>>,
-  targetSpellId?: SpellId
+  targetSpellId: SpellId = 'incendio'
 ): {
   totalResources: number;
+  common: number;
+  rare: number;
+  trophy: number;
   requiresFlyingReagent: boolean;
   minFlyingReagents: number;
   requiresEliteReagent: boolean;
@@ -5884,82 +6149,24 @@ export function getSpellUpgradeCost(
   requiresElementalReagent: boolean;
   minElementalReagents: number;
   specializationSurcharge: number;
+  specializationSurchargePercent: number;
   label: string;
 } {
-  const otherUpgradedCount = countUpgradedSpells(spellLevels, targetSpellId);
-  const extraBeyondCore = Math.max(0, otherUpgradedCount - MAX_CORE_SPECIALIZED_SPELLS + 1);
-  const specializationSurcharge =
-    spellLevels && otherUpgradedCount >= MAX_CORE_SPECIALIZED_SPELLS
-      ? extraBeyondCore * EXTRA_SPELL_SPECIALIZATION_SURCHARGE
-      : 0;
-
-  if (currentLevel <= 1) {
-    const total = 8 + specializationSurcharge;
-    return {
-      totalResources: total,
-      requiresFlyingReagent: false,
-      minFlyingReagents: 0,
-      requiresEliteReagent: false,
-      minEliteReagents: 0,
-      requiresElementalReagent: false,
-      minElementalReagents: 0,
-      specializationSurcharge,
-      label: `${total} ресурсов`,
-    };
-  }
-  if (currentLevel === 2) {
-    const total = 16 + specializationSurcharge;
-    return {
-      totalResources: total,
-      requiresFlyingReagent: true,
-      minFlyingReagents: 1,
-      requiresEliteReagent: false,
-      minEliteReagents: 0,
-      requiresElementalReagent: false,
-      minElementalReagents: 0,
-      specializationSurcharge,
-      label: `${total} ресурсов (в т.ч. 1 трофей неба)`,
-    };
-  }
-  if (currentLevel === 3) {
-    const total = 24 + specializationSurcharge;
-    return {
-      totalResources: total,
-      requiresFlyingReagent: true,
-      minFlyingReagents: 2,
-      requiresEliteReagent: true,
-      minEliteReagents: 1,
-      requiresElementalReagent: false,
-      minElementalReagents: 0,
-      specializationSurcharge,
-      label: `${total} ресурса (в т.ч. 2 трофея неба и 1 ядро/чешуя)`,
-    };
-  }
-  if (currentLevel === 4) {
-    const total = 32 + specializationSurcharge;
-    return {
-      totalResources: total,
-      requiresFlyingReagent: true,
-      minFlyingReagents: 3,
-      requiresEliteReagent: true,
-      minEliteReagents: 2,
-      requiresElementalReagent: false,
-      minElementalReagents: 0,
-      specializationSurcharge,
-      label: `${total} ресурса (в т.ч. 3 трофея неба и 2 ядра/чешуи)`,
-    };
-  }
-  const total = 42 + specializationSurcharge;
+  const req = getSpellUpgradeRequirements(targetSpellId, currentLevel, spellLevels);
   return {
-    totalResources: total,
-    requiresFlyingReagent: false,
-    minFlyingReagents: 0,
-    requiresEliteReagent: true,
-    minEliteReagents: 2,
-    requiresElementalReagent: true,
-    minElementalReagents: 3,
-    specializationSurcharge,
-    label: `${total} ресурса (в т.ч. 3 эссенции стихий 4-го ур. и 2 ядра/чешуи)`,
+    totalResources: req.common + req.rare + req.trophy,
+    common: req.common,
+    rare: req.rare,
+    trophy: req.trophy,
+    requiresFlyingReagent: req.trophy > 0,
+    minFlyingReagents: req.trophy,
+    requiresEliteReagent: req.rare > 0,
+    minEliteReagents: req.rare,
+    requiresElementalReagent: false,
+    minElementalReagents: 0,
+    specializationSurcharge: req.common - req.baseCommon + (req.rare - req.baseRare),
+    specializationSurchargePercent: req.specializationSurchargePercent,
+    label: req.label,
   };
 }
 
@@ -5997,122 +6204,19 @@ export function canAffordSpellUpgrade(
   currentLevel: number,
   inventory: Record<ReagentId, number>,
   spellLevels?: Partial<Record<SpellId, number>>,
-  targetSpellId?: SpellId
+  targetSpellId: SpellId = 'incendio'
 ): boolean {
-  if (currentLevel >= MAX_SPELL_LEVEL) return false;
-  const cost = getSpellUpgradeCost(currentLevel, spellLevels, targetSpellId);
-  let spendableTotal = getTotalReagentCount(inventory);
-  if (currentLevel < 5) {
-    spendableTotal -=
-      (inventory.fire_essence || 0) +
-      (inventory.water_essence || 0) +
-      (inventory.earth_essence || 0);
-  }
-  if (currentLevel < 3) {
-    spendableTotal -=
-      (inventory.boar_tusk || 0) +
-      (inventory.dark_core_shard || 0) +
-      (inventory.ice_dragon_scale || 0);
-  }
-  if (spendableTotal < cost.totalResources) return false;
-
-  if (cost.minFlyingReagents > 0) {
-    const flyingCount = (inventory.gargoyle_heart || 0) + (inventory.harpy_feather || 0);
-    if (flyingCount < cost.minFlyingReagents) return false;
-  }
-  if (cost.minEliteReagents > 0) {
-    const eliteCount = (inventory.ice_dragon_scale || 0) + (inventory.dark_core_shard || 0);
-    if (eliteCount < cost.minEliteReagents) return false;
-  }
-  if (cost.minElementalReagents > 0) {
-    const elemCount =
-      (inventory.fire_essence || 0) +
-      (inventory.water_essence || 0) +
-      (inventory.earth_essence || 0);
-    if (elemCount < cost.minElementalReagents) return false;
-  }
-  return true;
+  return canUpgradeSpell(targetSpellId, currentLevel, inventory, spellLevels);
 }
 
 export function consumeSpellUpgradeCost(
   currentLevel: number,
   inventory: Record<ReagentId, number>,
   spellLevels?: Partial<Record<SpellId, number>>,
-  targetSpellId?: SpellId
+  targetSpellId: SpellId = 'incendio'
 ): Record<ReagentId, number> {
-  const cost = getSpellUpgradeCost(currentLevel, spellLevels, targetSpellId);
-  const next = { ...inventory };
-  let remaining = cost.totalResources;
-
-  let elemNeeded = cost.minElementalReagents;
-  while (elemNeeded > 0 && remaining > 0) {
-    if ((next.fire_essence || 0) > 0) {
-      next.fire_essence -= 1;
-      remaining -= 1;
-      elemNeeded -= 1;
-    } else if ((next.water_essence || 0) > 0) {
-      next.water_essence -= 1;
-      remaining -= 1;
-      elemNeeded -= 1;
-    } else if ((next.earth_essence || 0) > 0) {
-      next.earth_essence -= 1;
-      remaining -= 1;
-      elemNeeded -= 1;
-    } else {
-      break;
-    }
-  }
-
-  let flyingNeeded = cost.minFlyingReagents;
-  while (flyingNeeded > 0 && remaining > 0) {
-    if ((next.gargoyle_heart || 0) > 0) {
-      next.gargoyle_heart -= 1;
-      remaining -= 1;
-      flyingNeeded -= 1;
-    } else if ((next.harpy_feather || 0) > 0) {
-      next.harpy_feather -= 1;
-      remaining -= 1;
-      flyingNeeded -= 1;
-    } else {
-      break;
-    }
-  }
-
-  let eliteNeeded = cost.minEliteReagents;
-  while (eliteNeeded > 0 && remaining > 0) {
-    if ((next.dark_core_shard || 0) > 0) {
-      next.dark_core_shard -= 1;
-      remaining -= 1;
-      eliteNeeded -= 1;
-    } else if ((next.ice_dragon_scale || 0) > 0) {
-      next.ice_dragon_scale -= 1;
-      remaining -= 1;
-      eliteNeeded -= 1;
-    } else {
-      break;
-    }
-  }
-
-  const spendOrder: ReagentId[] = [
-    'mandrake_root',
-    'ancient_wood',
-    'rat_hair',
-    ...(currentLevel >= 3
-      ? (['boar_tusk', 'gargoyle_heart', 'harpy_feather', 'dark_core_shard', 'ice_dragon_scale'] as ReagentId[])
-      : (['gargoyle_heart', 'harpy_feather'] as ReagentId[])),
-    ...(currentLevel >= 5
-      ? (['fire_essence', 'water_essence', 'earth_essence'] as ReagentId[])
-      : []),
-  ];
-
-  for (const rId of spendOrder) {
-    while (remaining > 0 && (next[rId] || 0) > 0) {
-      next[rId] -= 1;
-      remaining -= 1;
-    }
-  }
-
-  return next;
+  const req = getSpellUpgradeRequirements(targetSpellId, currentLevel, spellLevels);
+  return spendUpgradeRequirements(inventory, req);
 }
 
 /**
@@ -6366,11 +6470,11 @@ export const CRAFT_DRAW_TEMPLATES: Record<
   health_potion: {
     id: 'health_potion',
     title: 'Зелье Здоровья',
-    subtitle: 'Восстанавливает от 10 до 50 ОЗ в зависимости от точности рисунка колбы',
+    subtitle: 'Восстанавливает от 10 до 50 ОЗ. Рецепт: 1 Дерево + 1 Мандрагора, Мясо птицы или Скарабей',
     gestureLabel: 'Колба Жизни (⚗)',
     color: '#ef4444',
-    costLabel: '1 Корень мандрагоры',
-    cost: { mandrake_root: 1 },
+    costLabel: '1 Дерево + 1 (Мандрагора / Птица / Скарабей)',
+    cost: { ancient_wood: 1, mandrake_root: 1 },
     points: [
       { x: 0.42, y: 0.14 },
       { x: 0.42, y: 0.34 },
@@ -6477,6 +6581,80 @@ export const CRAFT_DRAW_TEMPLATES: Record<
     ],
   },
 };
+
+export const HEALTH_POTION_SECOND_INGREDIENTS: readonly ReagentId[] = [
+  'bird_meat',
+  'scarab_meat',
+  'mandrake_root',
+];
+
+export interface HealthPotionCraftStatus {
+  canCraft: boolean;
+  woodCount: number;
+  mandrakeCount: number;
+  birdCount: number;
+  scarabCount: number;
+  secondIngredientTotal: number;
+  chosenSecondIngredient: ReagentId | null;
+}
+
+/**
+ * Single source of truth for Healing Potion ('health_potion') crafting:
+ * Requires `1 ancient_wood` + ANY ONE of `1 bird_meat`, `1 scarab_meat`, or `1 mandrake_root`.
+ * Automatically prefers hunted ambient ingredients (`bird_meat`, `scarab_meat`) before `mandrake_root`.
+ */
+export function getHealthPotionCraftStatus(
+  inventory: Partial<Record<ReagentId, number>>
+): HealthPotionCraftStatus {
+  const woodCount = Math.max(0, inventory.ancient_wood || 0);
+  const birdCount = Math.max(0, inventory.bird_meat || 0);
+  const scarabCount = Math.max(0, inventory.scarab_meat || 0);
+  const mandrakeCount = Math.max(0, inventory.mandrake_root || 0);
+  const chosenSecondIngredient: ReagentId | null =
+    birdCount >= 1
+      ? 'bird_meat'
+      : scarabCount >= 1
+      ? 'scarab_meat'
+      : mandrakeCount >= 1
+      ? 'mandrake_root'
+      : null;
+
+  return {
+    canCraft: woodCount >= 1 && chosenSecondIngredient !== null,
+    woodCount,
+    mandrakeCount,
+    birdCount,
+    scarabCount,
+    secondIngredientTotal: mandrakeCount + birdCount + scarabCount,
+    chosenSecondIngredient,
+  };
+}
+
+export function consumeHealthPotionIngredients(inventory: Record<ReagentId, number>): {
+  success: boolean;
+  consumedSecond: ReagentId | null;
+  updatedInventory: Record<ReagentId, number>;
+} {
+  const status = getHealthPotionCraftStatus(inventory);
+  if (!status.canCraft || !status.chosenSecondIngredient) {
+    return {
+      success: false,
+      consumedSecond: null,
+      updatedInventory: inventory,
+    };
+  }
+  const next: Record<ReagentId, number> = { ...inventory };
+  next.ancient_wood = Math.max(0, (next.ancient_wood || 0) - 1);
+  next[status.chosenSecondIngredient] = Math.max(
+    0,
+    (next[status.chosenSecondIngredient] || 0) - 1
+  );
+  return {
+    success: true,
+    consumedSecond: status.chosenSecondIngredient,
+    updatedInventory: next,
+  };
+}
 
 /**
  * Evaluates a player's drawing on the Campfire Alchemy/Cooking canvas (`0..100%`).
@@ -7586,6 +7764,8 @@ export function createDefaultCharacterProfile(
       fire_essence: 0,
       water_essence: 0,
       earth_essence: 0,
+      bird_meat: 0,
+      scarab_meat: 0,
     },
     craftedPotions: [],
     cookedFoods: [],

@@ -39,11 +39,13 @@ import {
   TameableSpeciesId,
   canCraftEquipment,
   getTotalReagentCount,
+  getSpellUpgradeResourceCounts,
+  getSpellUpgradeRequirements,
+  canUpgradeSpell,
+  getHealthPotionCraftStatus,
   getSpellCooldownForLevel,
   getSpellHotkeyLabel,
   getTeleportMaxRange,
-  getSpellUpgradeCost,
-  canAffordSpellUpgrade,
   getPetTrainingStepCost,
   canAffordPetTrainingStep,
   LABYRINTH_MULTIPLAYER_MODES,
@@ -184,6 +186,24 @@ export const ItemBadgeIcon: React.FC<{
               <circle cx="17" cy="9" r="1.4" fill="#fef08a" />
             </g>
           </svg>
+        </div>
+      );
+    }
+
+    if (reagentId === 'bird_meat' || reagentId === 'scarab_meat') {
+      return (
+        <div
+          className="rounded-lg border flex items-center justify-center shrink-0"
+          style={{
+            width: size,
+            height: size,
+            backgroundColor: '#12101b',
+            borderColor: r.color,
+            fontSize: Math.max(12, Math.round(size * 0.56)),
+            lineHeight: 1,
+          }}
+        >
+          {r.icon || (reagentId === 'bird_meat' ? '🐦' : '🪲')}
         </div>
       );
     }
@@ -331,6 +351,7 @@ interface GrimoireModalProps {
   spellLevels: Record<SpellId, number>;
   onUpgradeSpell: (spellId: SpellId) => void;
   reagentInventory: Record<ReagentId, number>;
+  onDropReagent?: (reagentId: ReagentId) => void;
   ownedEquipment: EquipmentId[];
   equippedStaffId: EquipmentId;
   onCraftOrEquip: (id: EquipmentId) => void;
@@ -383,6 +404,7 @@ export const GrimoireModal: React.FC<GrimoireModalProps> = ({
   spellLevels,
   onUpgradeSpell,
   reagentInventory,
+  onDropReagent,
   ownedEquipment,
   equippedStaffId,
   onCraftOrEquip,
@@ -482,12 +504,17 @@ export const GrimoireModal: React.FC<GrimoireModalProps> = ({
     selectedSpellId === 'stupefy';
 
   const totalResources = getTotalReagentCount(reagentInventory);
-  const spellUpgradeCost = getSpellUpgradeCost(activeSpellLevel, spellLevels, selectedSpellId);
-  const canUpgradeActiveSpell = canAffordSpellUpgrade(
+  const resourceCounts = getSpellUpgradeResourceCounts(reagentInventory);
+  const spellUpgradeReq = getSpellUpgradeRequirements(
+    selectedSpellId,
+    activeSpellLevel,
+    spellLevels
+  );
+  const canUpgradeActiveSpell = canUpgradeSpell(
+    selectedSpellId,
     activeSpellLevel,
     reagentInventory,
-    spellLevels,
-    selectedSpellId
+    spellLevels
   );
 
   const petTrainingCost = getPetTrainingStepCost(tamedPet?.level || 1);
@@ -808,10 +835,7 @@ export const GrimoireModal: React.FC<GrimoireModalProps> = ({
       return hasWaterAndBat || (reagentInventory.bat_meat || 0) >= 2;
     }
     if (selectedRecipe === 'health_potion') {
-      return (
-        (reagentInventory.mandrake_root || 0) >= 1 ||
-        (reagentInventory.ancient_wood || 0) >= 1
-      );
+      return getHealthPotionCraftStatus(reagentInventory).canCraft;
     }
     return (
       (reagentInventory.mandrake_root || 0) >= 1 ||
@@ -935,7 +959,7 @@ export const GrimoireModal: React.FC<GrimoireModalProps> = ({
     >
       <div className="w-full max-w-4xl bg-[#13111c] border border-[#3b3154] rounded-xl shadow-2xl overflow-hidden flex flex-col max-h-[88vh]">
         {/* Modal Header */}
-        <div className="flex items-center justify-between px-6 py-4 border-b border-[#2a233d] bg-[#181524]">
+        <div className="flex flex-wrap items-center justify-between gap-3 px-6 py-4 border-b border-[#2a233d] bg-[#181524]">
           <div>
             <h2 className="font-display text-xl font-bold text-[#f5efe6] tracking-wide">
               Гримуар Арканума
@@ -944,14 +968,41 @@ export const GrimoireModal: React.FC<GrimoireModalProps> = ({
               Ур. {playerLevel} · Опыт {playerXp}/{nextLevelXp} XP
             </p>
           </div>
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="Закрыть Гримуар"
-            className="px-4 py-2 text-xs font-semibold text-[#f5efe6] bg-[#2a233d] hover:bg-[#3b3154] rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            В игру [Esc]
-          </button>
+          <div className="flex items-center gap-3 flex-wrap">
+            <div
+              data-testid="grimoire-header-resources"
+              className="flex items-center gap-2 px-3 py-1.5 rounded-lg bg-[#12101b] border border-[#2a233d] text-[11px] font-mono-num"
+            >
+              <span className="text-[#cbd5e1]">
+                Обычные:{' '}
+                <strong data-testid="header-res-common" className="text-[#4ade80]">
+                  {resourceCounts.common}
+                </strong>
+              </span>
+              <span className="text-[#475569]">·</span>
+              <span className="text-[#cbd5e1]">
+                Редкие:{' '}
+                <strong data-testid="header-res-rare" className="text-[#c084fc]">
+                  {resourceCounts.rare}
+                </strong>
+              </span>
+              <span className="text-[#475569]">·</span>
+              <span className="text-[#cbd5e1]">
+                Трофеи 4 эт.:{' '}
+                <strong data-testid="header-res-trophy" className="text-[#38bdf8]">
+                  {resourceCounts.trophy}
+                </strong>
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Закрыть Гримуар"
+              className="px-4 py-2 text-xs font-semibold text-[#f5efe6] bg-[#2a233d] hover:bg-[#3b3154] rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              В игру [Esc]
+            </button>
+          </div>
         </div>
 
         {/* Navigation Tabs */}
@@ -1023,7 +1074,16 @@ export const GrimoireModal: React.FC<GrimoireModalProps> = ({
                         Лечит: <strong>10–50 ОЗ</strong>
                       </div>
                       <div className="text-[10px] text-[#94a3b8] mt-0.5">
-                        Цена: 1 Мандрагора/Дрова
+                        (Мандрагора / Птица / Скарабей) + Дерево
+                      </div>
+                      <div
+                        data-testid="health-potion-recipe-counts"
+                        className="text-[10px] font-mono-num text-[#cbd5e1] mt-0.5"
+                      >
+                        {(() => {
+                          const st = getHealthPotionCraftStatus(reagentInventory);
+                          return `🪵${st.woodCount} · 🌿${st.mandrakeCount} 🐦${st.birdCount} 🪲${st.scarabCount}`;
+                        })()}
                       </div>
                     </button>
 
@@ -1159,7 +1219,7 @@ export const GrimoireModal: React.FC<GrimoireModalProps> = ({
                         </div>
                       ) : !canAffordSelectedRecipe() ? (
                         <div className="p-2.5 rounded-lg bg-[#271f10] border border-[#f59e0b] text-[#fde047] font-semibold">
-                          ⚠️ Недостаточно ингредиентов для рецепта ({selectedRecipe === 'rat_food' ? 'нужно 2 тушки крысы' : selectedRecipe === 'boar_food' ? 'нужно 2 мяса дикого кабана с 3–4 уровней' : selectedRecipe === 'bear_food' ? 'нужно 2 медвежатины с 5-го уровня' : selectedRecipe === 'bat_food' ? 'нужно 1 сырое мясо мыши + 1 вода 4 ур. (или 2 мыши)' : 'нужен 1 реагент'}).
+                          ⚠️ Недостаточно ингредиентов для рецепта ({selectedRecipe === 'health_potion' ? 'нужно 1 Дерево + 1 (Мандрагора, Мясо птицы или Скарабей)' : selectedRecipe === 'rat_food' ? 'нужно 2 тушки крысы' : selectedRecipe === 'boar_food' ? 'нужно 2 мяса дикого кабана с 3–4 уровней' : selectedRecipe === 'bear_food' ? 'нужно 2 медвежатины с 5-го уровня' : selectedRecipe === 'bat_food' ? 'нужно 1 сырое мясо мыши + 1 вода 4 ур. (или 2 мыши)' : 'нужен 1 реагент'}).
                         </div>
                       ) : (
                         <div className="space-y-2">
@@ -1325,41 +1385,58 @@ export const GrimoireModal: React.FC<GrimoireModalProps> = ({
                       <div
                         key={r.id}
                         data-testid={`inventory-resource-${r.id}`}
-                        className="px-2.5 py-2 rounded-lg bg-[#12101b] border border-[#262038] flex items-center justify-between gap-2"
+                        className="px-2.5 py-2 rounded-lg bg-[#12101b] border border-[#262038] flex flex-col justify-between gap-1.5"
                       >
-                        <div className="flex items-center gap-2 min-w-0">
-                          <ItemBadgeIcon kind="reagent" reagentId={r.id} size={26} />
-                          <span className="truncate text-[#e2d9f3]" title={r.sourceHint}>
-                            {r.id === 'ancient_wood'
-                              ? 'Дрова'
-                              : r.id === 'rat_meat'
-                              ? 'Тушка крысы'
-                              : r.id === 'boar_meat'
-                              ? 'Мясо кабана'
-                              : r.id === 'bear_meat'
-                              ? 'Медвежатина'
-                              : r.id === 'boar_tusk'
-                              ? 'Клык кабана'
-                              : r.id === 'bat_meat'
-                              ? 'Мясо мыши'
-                              : r.id === 'fire_essence'
-                              ? 'Огн. эссенция'
-                              : r.id === 'water_essence'
-                              ? 'Вода глубин'
-                              : r.id === 'earth_essence'
-                              ? 'Кам. ядро'
-                              : r.name.split(' ')[0]}
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-2 min-w-0">
+                            <ItemBadgeIcon kind="reagent" reagentId={r.id} size={26} />
+                            <span className="truncate text-[#e2d9f3]" title={r.sourceHint}>
+                              {r.id === 'ancient_wood'
+                                ? 'Дрова'
+                                : r.id === 'rat_meat'
+                                ? 'Тушка крысы'
+                                : r.id === 'boar_meat'
+                                ? 'Мясо кабана'
+                                : r.id === 'bear_meat'
+                                ? 'Медвежатина'
+                                : r.id === 'boar_tusk'
+                                ? 'Клык кабана'
+                                : r.id === 'bat_meat'
+                                ? 'Мясо мыши'
+                                : r.id === 'fire_essence'
+                                ? 'Огн. эссенция'
+                                : r.id === 'water_essence'
+                                ? 'Вода глубин'
+                                : r.id === 'earth_essence'
+                                ? 'Кам. ядро'
+                                : r.id === 'bird_meat'
+                                ? 'Мясо птицы'
+                                : r.id === 'scarab_meat'
+                                ? 'Скарабей'
+                                : r.name.split(' ')[0]}
+                            </span>
+                          </div>
+                          <span
+                            className="font-bold px-1.5 py-0.5 rounded text-[11px] shrink-0"
+                            style={{
+                              color: count > 0 ? '#09080d' : '#64748b',
+                              backgroundColor: count > 0 ? r.color : '#1e1b2e',
+                            }}
+                          >
+                            {count}
                           </span>
                         </div>
-                        <span
-                          className="font-bold px-1.5 py-0.5 rounded text-[11px] shrink-0"
-                          style={{
-                            color: count > 0 ? '#09080d' : '#64748b',
-                            backgroundColor: count > 0 ? r.color : '#1e1b2e',
-                          }}
-                        >
-                          {count}
-                        </span>
+                        {count > 0 && onDropReagent && (
+                          <button
+                            type="button"
+                            data-testid={`drop-reagent-${r.id}`}
+                            aria-label={`Выбросить на пол: ${r.name}`}
+                            onClick={() => onDropReagent(r.id)}
+                            className="w-full min-h-[28px] px-2 py-1 rounded-md text-[11px] font-semibold bg-[#221c35] hover:bg-[#31284d] active:scale-[0.98] text-[#fde047] border border-[#4c3e75]/80 transition-colors cursor-pointer touch-manipulation"
+                          >
+                            ⬇️ На пол
+                          </button>
+                        )}
                       </div>
                     );
                   })}
@@ -1741,13 +1818,21 @@ export const GrimoireModal: React.FC<GrimoireModalProps> = ({
                   </div>
                 )}
 
-                {/* Progressive 6-Level Spell Upgrade Block (Level 6 unlocks Elemental Awakening!) */}
+                {/* Progressive 6-Level Spell Upgrade Block (Tier 1: Lv 1-3 Common | Tier 2: Lv 4-6 Rare + Trophies + Specialization) */}
                 <div className="p-4 rounded-lg bg-[#12101b] border border-[#3b3154] space-y-3">
-                  <div className="flex items-center justify-between text-xs font-mono-num">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-mono-num">
                     <span className="font-bold text-[#f5efe6]">
                       Уровень: {activeSpellLevel} / {MAX_SPELL_LEVEL} (+{(activeSpellLevel - 1) * 20}% · КД {activeSpellCooldown}с)
                     </span>
-                    <span className="text-[#fde047]">Ресурсов для крафта: {totalResources}</span>
+                    {spellUpgradeReq.specializationSurchargePercent > 0 && (
+                      <span
+                        data-testid="spell-specialization-surcharge-tag"
+                        className="px-2 py-0.5 rounded bg-[#431407] border border-[#f97316] text-[#fdba74] text-[10px] font-bold"
+                        title="У вас уже есть 3+ заклинания Ур. 4+ — прокачка дополнительных чар на Ур. 4–6 стоит на 50% дороже по обычным и редким реагентам"
+                      >
+                        Наценка специализации: +{spellUpgradeReq.specializationSurchargePercent}%
+                      </span>
+                    )}
                   </div>
 
                   {isCombatSpell && (
@@ -1766,7 +1851,7 @@ export const GrimoireModal: React.FC<GrimoireModalProps> = ({
                     }`}
                   >
                     <strong>
-                      {activeSpellLevel >= 6 ? '⚡ Пробуждение 6 ур. АКТИВНО: ' : '⚡ Пробуждение на 6 ур. (ресурсы 4 этажа): '}
+                      {activeSpellLevel >= 6 ? '⚡ Пробуждение 6 ур. АКТИВНО: ' : '⚡ Пробуждение на 6 ур.: '}
                     </strong>
                     {SPELL_LEVEL_6_EFFECTS[activeSpell.id]}
                   </div>
@@ -1786,60 +1871,69 @@ export const GrimoireModal: React.FC<GrimoireModalProps> = ({
                     ))}
                   </div>
 
-                  {activeSpellLevel < MAX_SPELL_LEVEL &&
-                    (spellUpgradeCost.minFlyingReagents > 0 ||
-                      spellUpgradeCost.minEliteReagents > 0 ||
-                      (spellUpgradeCost.minElementalReagents ?? 0) > 0) && (
-                      <div className="text-[11px] font-mono-num text-[#cbd5e1] space-y-0.5">
-                        {spellUpgradeCost.minFlyingReagents > 0 && (
-                          <div>
-                            Трофеи неба (Сердце горгульи / Перо гарпии):{' '}
-                            <strong className="text-[#38bdf8]">
-                              {(reagentInventory.gargoyle_heart || 0) +
-                                (reagentInventory.harpy_feather || 0)}
-                              /{spellUpgradeCost.minFlyingReagents}
-                            </strong>
-                          </div>
-                        )}
-                        {spellUpgradeCost.minEliteReagents > 0 && (
-                          <div>
-                            Редкие трофеи (Осколок ядра / Чешуя дракона):{' '}
-                            <strong className="text-[#fde047]">
-                              {(reagentInventory.dark_core_shard || 0) +
-                                (reagentInventory.ice_dragon_scale || 0)}
-                              /{spellUpgradeCost.minEliteReagents}
-                            </strong>
-                          </div>
-                        )}
-                        {(spellUpgradeCost.minElementalReagents ?? 0) > 0 && (
-                          <div>
-                            Эссенции Стихий 4 уровня (Огонь / Вода / Земля):{' '}
-                            <strong className="text-[#f97316]">
-                              {(reagentInventory.fire_essence || 0) +
-                                (reagentInventory.water_essence || 0) +
-                                (reagentInventory.earth_essence || 0)}
-                              /{spellUpgradeCost.minElementalReagents}
-                            </strong>
-                          </div>
-                        )}
-                      </div>
-                    )}
+                  {!spellUpgradeReq.isMaxLevel && (
+                    <div
+                      data-testid="spell-upgrade-requirements-list"
+                      className="flex flex-wrap items-center gap-2 text-[11px] font-mono-num"
+                    >
+                      <span
+                        data-testid="spell-req-common"
+                        data-missing={resourceCounts.common < spellUpgradeReq.common ? 'true' : 'false'}
+                        className={`px-2.5 py-1 rounded-md border ${
+                          resourceCounts.common >= spellUpgradeReq.common
+                            ? 'bg-[#0f2419] border-[#166534] text-[#86efac]'
+                            : 'bg-[#2b1116] border-[#dc2626] text-[#fca5a5] font-bold'
+                        }`}
+                      >
+                        Обычные {resourceCounts.common}/{spellUpgradeReq.common}
+                      </span>
+
+                      {spellUpgradeReq.rare > 0 && (
+                        <span
+                          data-testid="spell-req-rare"
+                          data-missing={resourceCounts.rare < spellUpgradeReq.rare ? 'true' : 'false'}
+                          className={`px-2.5 py-1 rounded-md border ${
+                            resourceCounts.rare >= spellUpgradeReq.rare
+                              ? 'bg-[#211433] border-[#7e22ce] text-[#d8b4fe]'
+                              : 'bg-[#2b1116] border-[#dc2626] text-[#fca5a5] font-bold'
+                          }`}
+                        >
+                          Редкие {resourceCounts.rare}/{spellUpgradeReq.rare}
+                        </span>
+                      )}
+
+                      {spellUpgradeReq.trophy > 0 && (
+                        <span
+                          data-testid="spell-req-trophy"
+                          data-missing={resourceCounts.trophy < spellUpgradeReq.trophy ? 'true' : 'false'}
+                          className={`px-2.5 py-1 rounded-md border ${
+                            resourceCounts.trophy >= spellUpgradeReq.trophy
+                              ? 'bg-[#0c2233] border-[#0284c7] text-[#7dd3fc]'
+                              : 'bg-[#2b1116] border-[#dc2626] text-[#fca5a5] font-bold'
+                          }`}
+                        >
+                          Трофеи неба / 4 эт. {resourceCounts.trophy}/{spellUpgradeReq.trophy}
+                        </span>
+                      )}
+                    </div>
+                  )}
 
                   <button
                     type="button"
-                    disabled={activeSpellLevel >= MAX_SPELL_LEVEL || !canUpgradeActiveSpell}
+                    data-testid="spell-upgrade-btn"
+                    disabled={spellUpgradeReq.isMaxLevel || !canUpgradeActiveSpell}
                     onClick={() => onUpgradeSpell(activeSpell.id)}
                     className={`w-full py-2.5 text-xs font-bold rounded-lg transition-colors cursor-pointer ${
-                      activeSpellLevel >= MAX_SPELL_LEVEL
+                      spellUpgradeReq.isMaxLevel
                         ? 'bg-[#15803d] text-white'
                         : canUpgradeActiveSpell
                         ? 'bg-[#f59e0b] hover:bg-[#fbbf24] text-[#09080d]'
                         : 'bg-[#241f33] text-[#64748b] cursor-not-allowed'
                     }`}
                   >
-                    {activeSpellLevel >= MAX_SPELL_LEVEL
+                    {spellUpgradeReq.isMaxLevel
                       ? 'Максимальный уровень (Ур. 6 · Пробуждение Стихий активно!)'
-                      : `Улучшить до Ур. ${activeSpellLevel + 1} (${spellUpgradeCost.label})`}
+                      : `Улучшить до Ур. ${spellUpgradeReq.targetLevel} (${spellUpgradeReq.label})`}
                   </button>
                 </div>
               </div>

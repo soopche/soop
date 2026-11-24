@@ -31,14 +31,17 @@ import {
   QuestEventType,
   ReagentId,
   REAGENTS,
+  REAGENT_CATALOG,
   CastInputMode,
   SpellId,
   SPELLS,
   SPELL_ORDER,
   TameableSpeciesId,
-  canAffordSpellUpgrade,
-  consumeSpellUpgradeCost,
-  getSpellUpgradeCost,
+  getSpellUpgradeRequirements,
+  canUpgradeSpell,
+  spendUpgradeRequirements,
+  consumeHealthPotionIngredients,
+  getHealthPotionCraftStatus,
   canAffordPetTrainingStep,
   consumePetTrainingStepCost,
   getPetTrainingStepCost,
@@ -497,6 +500,8 @@ export default function App() {
     fire_essence: 0,
     water_essence: 0,
     earth_essence: 0,
+    bird_meat: 0,
+    scarab_meat: 0,
   });
   const [craftedPotions, setCraftedPotions] = useState<CraftedPotionItem[]>([]);
   const [cookedFoods, setCookedFoods] = useState<
@@ -869,7 +874,10 @@ export default function App() {
     setOwnedArtifacts(profile.ownedArtifacts);
     setEquippedArtifacts(profile.equippedArtifacts);
     setSpellLevels({ ...INITIAL_SPELL_LEVELS, ...profile.spellLevels });
-    setReagentInventory(profile.reagentInventory);
+    setReagentInventory({
+      ...createDefaultCharacterProfile(profile.ownerId, profile.name, profile.id).reagentInventory,
+      ...profile.reagentInventory,
+    });
     setCraftedPotions(profile.craftedPotions || []);
     setCookedFoods(profile.cookedFoods || []);
     setCookedBatFoods(profile.cookedBatFoods || []);
@@ -1544,6 +1552,16 @@ export default function App() {
             worldRef.current?.applyRemoteWorldEvent(ev);
           }
         },
+        onLootDrop: (data) => {
+          if (stateRef.current.labyrinthMultiplayerMode === 'shared') {
+            worldRef.current?.spawnRemoteDroppedLoot(data);
+          }
+        },
+        onLootPickup: (data) => {
+          if (stateRef.current.labyrinthMultiplayerMode === 'shared') {
+            worldRef.current?.removeLootBySyncId(data.syncId);
+          }
+        },
         onStageAdvanced: (data) => {
           if (
             data.senderId !== stateRef.current.selfPlayerId &&
@@ -1791,6 +1809,25 @@ export default function App() {
       },
       onMultiplayerWorldEvent: (payload) => {
         roomSessionRef.current?.sendWorldEvent(payload);
+      },
+      getReagentInventory: () => stateRef.current.reagentInventory,
+      onConsumeReagent: (reagentId, amount) => {
+        const qty = Math.max(1, Math.round(amount));
+        const cur = stateRef.current.reagentInventory[reagentId] || 0;
+        if (cur < qty) return false;
+        const nextInv: Record<ReagentId, number> = {
+          ...stateRef.current.reagentInventory,
+          [reagentId]: cur - qty,
+        };
+        stateRef.current.reagentInventory = nextInv;
+        setReagentInventory(nextInv);
+        return true;
+      },
+      onMultiplayerLootDrop: (payload) => {
+        roomSessionRef.current?.sendLootDrop(payload);
+      },
+      onMultiplayerLootPickup: (payload) => {
+        roomSessionRef.current?.sendLootPickup(payload.syncId);
       },
     });
 
@@ -3396,18 +3433,18 @@ export default function App() {
     }
   };
 
-  // Progressive Spell Upgrade (Level 1..6: unlocks 2 projectiles at Level 4+ and Elemental Awakening at Level 6!)
+  // Progressive Spell Upgrade (Level 1..6: Tier 1 Common [1->3], Tier 2 Rare+Trophies+Specialization [4->6])
   const handleUpgradeSpell = (spellId: SpellId) => {
     const currentLvl = spellLevels[spellId] || 1;
-    if (currentLvl >= MAX_SPELL_LEVEL) return;
+    const req = getSpellUpgradeRequirements(spellId, currentLvl, spellLevels);
+    if (req.isMaxLevel) return;
 
-    const cost = getSpellUpgradeCost(currentLvl, spellLevels, spellId);
-    if (!canAffordSpellUpgrade(currentLvl, reagentInventory, spellLevels, spellId)) {
-      showToast(`Нужно: ${cost.label}`);
+    if (!canUpgradeSpell(spellId, currentLvl, reagentInventory, spellLevels)) {
+      showToast(`Нужно: ${req.label}`);
       return;
     }
 
-    const updatedInv = consumeSpellUpgradeCost(currentLvl, reagentInventory, spellLevels, spellId);
+    const updatedInv = spendUpgradeRequirements(reagentInventory, req);
     setReagentInventory(updatedInv);
     const nextLvl = currentLvl + 1;
     setSpellLevels((prev) => ({
@@ -3703,23 +3740,30 @@ export default function App() {
     }
 
     // Health or Mana Potion
-    const useMandrake = (reagentInventory.mandrake_root || 0) >= 1;
-    const useRatHair =
-      !useMandrake && recipeId === 'mana_potion' && (reagentInventory.rat_hair || 0) >= 1;
-    const useWood =
-      !useMandrake && !useRatHair && (reagentInventory.ancient_wood || 0) >= 1;
+    if (recipeId === 'health_potion') {
+      const status = getHealthPotionCraftStatus(reagentInventory);
+      if (!status.canCraft || !status.chosenSecondIngredient) {
+        showToast('Нужно 1 Дерево + 1 (Мандрагора, Мясо птицы или Скарабей)!');
+        return;
+      }
+      setReagentInventory((prev) => consumeHealthPotionIngredients(prev).updatedInventory);
+    } else {
+      const useMandrake = (reagentInventory.mandrake_root || 0) >= 1;
+      const useRatHair = !useMandrake && (reagentInventory.rat_hair || 0) >= 1;
+      const useWood = !useMandrake && !useRatHair && (reagentInventory.ancient_wood || 0) >= 1;
 
-    if (!useMandrake && !useRatHair && !useWood) {
-      showToast('Недостаточно реагентов для варки зелья!');
-      return;
+      if (!useMandrake && !useRatHair && !useWood) {
+        showToast('Недостаточно реагентов для варки зелья маны!');
+        return;
+      }
+
+      setReagentInventory((prev) => ({
+        ...prev,
+        mandrake_root: useMandrake ? Math.max(0, (prev.mandrake_root || 0) - 1) : prev.mandrake_root,
+        rat_hair: useRatHair ? Math.max(0, (prev.rat_hair || 0) - 1) : prev.rat_hair,
+        ancient_wood: useWood ? Math.max(0, (prev.ancient_wood || 0) - 1) : prev.ancient_wood,
+      }));
     }
-
-    setReagentInventory((prev) => ({
-      ...prev,
-      mandrake_root: useMandrake ? Math.max(0, (prev.mandrake_root || 0) - 1) : prev.mandrake_root,
-      rat_hair: useRatHair ? Math.max(0, (prev.rat_hair || 0) - 1) : prev.rat_hair,
-      ancient_wood: useWood ? Math.max(0, (prev.ancient_wood || 0) - 1) : prev.ancient_wood,
-    }));
 
     const kind = recipeId === 'health_potion' ? 'health' : 'mana';
     const potion = calculateCraftedPotionStats(kind, accuracy);
@@ -5346,6 +5390,13 @@ export default function App() {
           spellLevels={spellLevels}
           onUpgradeSpell={handleUpgradeSpell}
           reagentInventory={reagentInventory}
+          onDropReagent={(reagentId) => {
+            const ok = worldRef.current?.dropReagentToGround(reagentId, 1);
+            if (ok) {
+              const label = REAGENT_CATALOG[reagentId]?.name ?? reagentId;
+              showToast(`📦 Выброшено на пол: ${label}`);
+            }
+          }}
           ownedEquipment={ownedEquipment}
           equippedStaffId={equippedStaffId}
           onCraftOrEquip={handleCraftOrEquip}

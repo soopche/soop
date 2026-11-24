@@ -747,6 +747,29 @@ export class ArcaneAudioEngine {
     });
   }
 
+  public playItemDropSound() {
+    if (this.muted) return;
+    const audio = this.ensureContext();
+    if (!audio) return;
+    const { ctx, out } = audio;
+    const now = ctx.currentTime;
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'triangle';
+    osc.frequency.setValueAtTime(this.pitchJitter(175), now);
+    osc.frequency.exponentialRampToValueAtTime(92, now + 0.09);
+    gain.gain.setValueAtTime(0.001, now);
+    gain.gain.linearRampToValueAtTime(0.09, now + 0.012);
+    gain.gain.linearRampToValueAtTime(0.0001, now + 0.1);
+    osc.connect(gain);
+    gain.connect(out);
+    osc.onended = () => {
+      gain.disconnect();
+    };
+    osc.start(now);
+    osc.stop(now + 0.105);
+  }
+
   /**
    * Plays File #1 for chopping trees ('ancient_wood') or File #2 for picking flowers ('mandrake_root'),
    * falling back to playPickupChime() if not decoded yet.

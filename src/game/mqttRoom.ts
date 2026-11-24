@@ -635,7 +635,23 @@ export interface MqttRoomConnectionOptions {
     healerName: string;
     healAmount: number;
   }) => void;
+  onLootDrop?: (data: LootDropSyncPayload) => void;
+  onLootPickup?: (data: LootPickupSyncPayload) => void;
   onDuelReset: () => void;
+}
+
+export interface LootDropSyncPayload {
+  syncId: string;
+  reagentId: ReagentId;
+  amount: number;
+  x: number;
+  z: number;
+  dropperId: string;
+}
+
+export interface LootPickupSyncPayload {
+  syncId: string;
+  pickerId: string;
 }
 
 export interface MqttRoomController {
@@ -691,6 +707,8 @@ export interface MqttRoomController {
     }>;
   }) => void;
   sendWorldEvent: (payload: SharedWorldEventPayload) => void;
+  sendLootDrop: (payload: Omit<LootDropSyncPayload, 'dropperId'>) => void;
+  sendLootPickup: (syncId: string) => void;
   sendSetMode: (nextMode: LabyrinthMultiplayerMode, stage: LabyrinthStageId) => void;
   sendStartGame: (stage: 1 | 2 | 3 | 4 | 5) => void;
   sendStageAdvance: (payload: {
@@ -738,6 +756,7 @@ type RoomEventMessage =
       stageEpoch: number;
       enemies: EnemyWireState[];
       worldEvents: Array<{ eventId: string; payload: SharedWorldEventPayload }>;
+      droppedLoot?: LootDropSyncPayload[];
     }
   | {
       type: 'spell_cast';
@@ -856,6 +875,24 @@ type RoomEventMessage =
       stageEpoch: number;
     }
   | {
+      type: 'loot_drop';
+      eventId: string;
+      stageEpoch: number;
+      syncId: string;
+      reagentId: ReagentId;
+      amount: number;
+      x: number;
+      z: number;
+      dropperId: string;
+    }
+  | {
+      type: 'loot_pickup';
+      eventId: string;
+      stageEpoch: number;
+      syncId: string;
+      pickerId: string;
+    }
+  | {
       type: 'duel_reset';
       eventId: string;
       senderId: string;
@@ -909,6 +946,7 @@ export function connectMqttRoom(opts: MqttRoomConnectionOptions): MqttRoomContro
   playersMap.set(selfId, selfPlayer);
   const enemiesMap = new Map<string, EnemyWireState>();
   const worldEventsHistory = new Map<string, { eventId: string; payload: SharedWorldEventPayload }>();
+  const activeDroppedLoot = new Map<string, LootDropSyncPayload>();
 
   const seenEventIds = new Set<string>();
   const seenDeadIds = new Set<string>();
@@ -981,6 +1019,7 @@ export function connectMqttRoom(opts: MqttRoomConnectionOptions): MqttRoomContro
     currentStageEpoch = nextEpoch;
     enemiesMap.clear();
     worldEventsHistory.clear();
+    activeDroppedLoot.clear();
     for (const p of playersMap.values()) {
       p.isDead = false;
     }
@@ -1023,7 +1062,14 @@ export function connectMqttRoom(opts: MqttRoomConnectionOptions): MqttRoomContro
       // and coordinator sends current world/enemy snapshot.
       if (!wasKnown || msg.join) {
         publishSelfState(false);
-        if (shouldSendInitAsCoordinator && (enemiesMap.size > 0 || worldEventsHistory.size > 0 || currentLabyrinthStage > 1 || currentLabyrinthMode !== 'shared')) {
+        if (
+          shouldSendInitAsCoordinator &&
+          (enemiesMap.size > 0 ||
+            worldEventsHistory.size > 0 ||
+            activeDroppedLoot.size > 0 ||
+            currentLabyrinthStage > 1 ||
+            currentLabyrinthMode !== 'shared')
+        ) {
           publishJson(eventsTopic, {
             type: 'init_state',
             eventId: `init_${selfId}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
@@ -1034,6 +1080,7 @@ export function connectMqttRoom(opts: MqttRoomConnectionOptions): MqttRoomContro
             stageEpoch: currentStageEpoch,
             enemies: Array.from(enemiesMap.values()),
             worldEvents: Array.from(worldEventsHistory.values()),
+            droppedLoot: Array.from(activeDroppedLoot.values()),
           } satisfies RoomEventMessage);
         }
       }
@@ -1066,6 +1113,14 @@ export function connectMqttRoom(opts: MqttRoomConnectionOptions): MqttRoomContro
           if (!rememberId(item.eventId)) {
             recordWorldEventHistory(worldEventsHistory, item.eventId, item.payload);
             opts.onWorldEvent(item.payload);
+          }
+        }
+        if (Array.isArray(msg.droppedLoot) && msg.labyrinthMode === 'shared') {
+          for (const drop of msg.droppedLoot) {
+            if (drop && drop.syncId && !activeDroppedLoot.has(drop.syncId)) {
+              activeDroppedLoot.set(drop.syncId, drop);
+              opts.onLootDrop?.(drop);
+            }
           }
         }
         break;
@@ -1282,6 +1337,35 @@ export function connectMqttRoom(opts: MqttRoomConnectionOptions): MqttRoomContro
         if (rememberId(msg.eventId)) return;
         resetEpochState(msg.stageEpoch);
         opts.onAllDeadReset(msg.stage);
+        break;
+      }
+
+      case 'loot_drop': {
+        if (currentLabyrinthMode !== 'shared') return;
+        if (msg.stageEpoch !== currentStageEpoch) return;
+        if (msg.dropperId === selfId || rememberId(msg.eventId)) return;
+        const dropPayload: LootDropSyncPayload = {
+          syncId: msg.syncId,
+          reagentId: msg.reagentId,
+          amount: Math.max(1, Math.round(msg.amount || 1)),
+          x: msg.x,
+          z: msg.z,
+          dropperId: msg.dropperId,
+        };
+        activeDroppedLoot.set(msg.syncId, dropPayload);
+        opts.onLootDrop?.(dropPayload);
+        break;
+      }
+
+      case 'loot_pickup': {
+        if (currentLabyrinthMode !== 'shared') return;
+        if (msg.stageEpoch !== currentStageEpoch) return;
+        if (msg.pickerId === selfId || rememberId(msg.eventId)) return;
+        activeDroppedLoot.delete(msg.syncId);
+        opts.onLootPickup?.({
+          syncId: msg.syncId,
+          pickerId: msg.pickerId,
+        });
         break;
       }
 
@@ -1644,6 +1728,43 @@ export function connectMqttRoom(opts: MqttRoomConnectionOptions): MqttRoomContro
       } satisfies RoomEventMessage);
     },
 
+    sendLootDrop: (payload) => {
+      if (disposed || currentLabyrinthMode !== 'shared') return;
+      const syncId = payload.syncId;
+      if (!syncId) return;
+      const eventId = `ldrop_${selfId}_${syncId}`;
+      rememberId(eventId);
+      const fullPayload: LootDropSyncPayload = {
+        syncId,
+        reagentId: payload.reagentId,
+        amount: Math.max(1, Math.round(payload.amount || 1)),
+        x: Number(payload.x.toFixed(2)),
+        z: Number(payload.z.toFixed(2)),
+        dropperId: selfId,
+      };
+      activeDroppedLoot.set(syncId, fullPayload);
+      publishJson(eventsTopic, {
+        type: 'loot_drop',
+        eventId,
+        stageEpoch: currentStageEpoch,
+        ...fullPayload,
+      } satisfies RoomEventMessage);
+    },
+
+    sendLootPickup: (syncId) => {
+      if (disposed || currentLabyrinthMode !== 'shared' || !syncId) return;
+      const eventId = `lpick_${selfId}_${syncId}`;
+      rememberId(eventId);
+      activeDroppedLoot.delete(syncId);
+      publishJson(eventsTopic, {
+        type: 'loot_pickup',
+        eventId,
+        stageEpoch: currentStageEpoch,
+        syncId,
+        pickerId: selfId,
+      } satisfies RoomEventMessage);
+    },
+
     sendSetMode: (nextMode, stage) => {
       if (disposed) return;
       currentLabyrinthMode = nextMode;
@@ -1802,6 +1923,7 @@ export function connectMqttRoom(opts: MqttRoomConnectionOptions): MqttRoomContro
       playersMap.clear();
       enemiesMap.clear();
       worldEventsHistory.clear();
+      activeDroppedLoot.clear();
     },
   };
 }
