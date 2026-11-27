@@ -26,6 +26,8 @@ import {
   CAMPFIRE_TELEPORT_COOLDOWN_SEC,
   calculateElementalAllyStats,
   calculateExplosiveBarrelDamage,
+  calculateInfusedSwordSlashDamage,
+  SwordElementId,
   countWallsSurroundingCampfire,
   findAimedWoodenWall,
   getCampfireEffectiveRegen,
@@ -261,6 +263,7 @@ export interface HudSnapshot {
     ignitesOnHit: boolean;
     stuns: boolean;
     stunsOnHitSec: number;
+    element: SwordElementId | null;
   } | null;
   playerFearTimeLeft: number;
   testInvulnerable?: boolean;
@@ -283,6 +286,7 @@ export interface HudSnapshot {
     phase: 1 | 2 | 3 | 4;
     waitingForPrep: boolean;
     completed: boolean;
+    voiceCastDone: boolean;
     prepState: Stage0PrepState;
     activeBanner: string;
   } | null;
@@ -885,6 +889,7 @@ export class ArcaneWorldEngine {
   public labyrinthStage: LabyrinthStageId = 1;
   private stage0StepIndex = 0;
   private stage0Completed = false;
+  private stage0VoiceCastDone = false;
   private stage0PrepState: Stage0PrepState = {
     active: false,
     completed: false,
@@ -1009,6 +1014,7 @@ export class ArcaneWorldEngine {
     swingAnimTimer: number;
     swingDir: -1 | 1;
     swingHand: 'left' | 'right';
+    element: SwordElementId | null;
     warningSoundPlayed?: boolean;
   } | null = null;
 
@@ -3080,17 +3086,22 @@ export class ArcaneWorldEngine {
       side: THREE.DoubleSide,
     });
 
-    // Hilt & Golden Pommel wrapped by the right hand fingers
+    // Hilt & Golden Pommel wrapped by the hand fingers
     const grip = new THREE.Mesh(
       new THREE.CylinderGeometry(0.022, 0.025, 0.22, 8),
-      new THREE.MeshStandardMaterial({ color: 0x1e1b4b, roughness: 0.45, metalness: 0.35 })
+      new THREE.MeshStandardMaterial({
+        color: 0x1e1b4b,
+        roughness: 0.45,
+        metalness: 0.35,
+        flatShading: true,
+      })
     );
     grip.position.set(0, 0.02, 0);
 
     const pommel = new THREE.Mesh(new THREE.OctahedronGeometry(0.036, 0), goldGuardMat);
-    pommel.position.set(0, -0.10, 0);
+    pommel.position.set(0, -0.1, 0);
 
-    // Ornate Golden Crossguard with Glowing Cyan Gem right above the hand grip
+    // Ornate Golden Crossguard with Glowing Gem right above the hand grip
     const crossguard = new THREE.Mesh(new THREE.BoxGeometry(0.28, 0.042, 0.052), goldGuardMat);
     crossguard.position.set(0, 0.14, 0);
     const guardWingL = new THREE.Mesh(new THREE.ConeGeometry(0.028, 0.09, 4), goldGuardMat);
@@ -3124,6 +3135,215 @@ export class ArcaneWorldEngine {
     );
     auraBlade.position.set(0, 0.16 + bladeLength * 0.52, 0);
 
+    // === 1. FIRE OVERLAY (jagged low-poly orange/yellow flame fins + charred core accents + 4 floating ember octahedra) ===
+    const fireOverlay = new THREE.Group();
+    fireOverlay.visible = false;
+    const fireOuterMat = new THREE.MeshStandardMaterial({
+      color: 0xff6b00,
+      emissive: 0xea580c,
+      emissiveIntensity: 1.55,
+      roughness: 0.28,
+      metalness: 0.08,
+      flatShading: true,
+    });
+    const fireHotMat = new THREE.MeshStandardMaterial({
+      color: 0xfde047,
+      emissive: 0xf59e0b,
+      emissiveIntensity: 1.8,
+      roughness: 0.2,
+      metalness: 0.05,
+      flatShading: true,
+    });
+    const fireCharMat = new THREE.MeshStandardMaterial({
+      color: 0x261510,
+      emissive: 0x451a03,
+      emissiveIntensity: 0.3,
+      roughness: 0.85,
+      metalness: 0.12,
+      flatShading: true,
+    });
+    const flameFinGeo = new THREE.ConeGeometry(0.028, 0.13, 3);
+    const emberGeo = new THREE.OctahedronGeometry(0.016, 0);
+    const charCoreGeo = new THREE.OctahedronGeometry(0.024, 0);
+
+    const flameFinSpecs: Array<{
+      x: number;
+      y: number;
+      z: number;
+      rz: number;
+      sy: number;
+      hot: boolean;
+    }> = [
+      { x: -0.058, y: 0.24, z: 0.002, rz: 0.72, sy: 1.05, hot: false },
+      { x: 0.058, y: 0.29, z: -0.002, rz: -0.72, sy: 1.12, hot: true },
+      { x: -0.062, y: 0.42, z: 0.004, rz: 0.64, sy: 1.24, hot: true },
+      { x: 0.062, y: 0.48, z: -0.004, rz: -0.64, sy: 1.2, hot: false },
+      { x: -0.056, y: 0.62, z: -0.003, rz: 0.56, sy: 1.08, hot: false },
+      { x: 0.056, y: 0.68, z: 0.003, rz: -0.56, sy: 1.05, hot: true },
+    ];
+    for (const finSpec of flameFinSpecs) {
+      const fin = new THREE.Mesh(flameFinGeo, finSpec.hot ? fireHotMat : fireOuterMat);
+      fin.position.set(finSpec.x, finSpec.y, finSpec.z);
+      fin.rotation.z = finSpec.rz;
+      fin.scale.set(1.12, finSpec.sy, 0.52);
+      fireOverlay.add(fin);
+    }
+    const charAccent1 = new THREE.Mesh(charCoreGeo, fireCharMat);
+    charAccent1.position.set(0, 0.32, 0);
+    charAccent1.scale.set(1.15, 2.0, 0.62);
+    const charAccent2 = new THREE.Mesh(charCoreGeo, fireCharMat);
+    charAccent2.position.set(0, 0.54, 0);
+    charAccent2.scale.set(1.0, 1.85, 0.62);
+    fireOverlay.add(charAccent1, charAccent2);
+
+    const fireEmberPositions: Array<[number, number, number]> = [
+      [-0.105, 0.3, 0.018],
+      [0.108, 0.42, -0.016],
+      [-0.098, 0.58, -0.014],
+      [0.095, 0.72, 0.02],
+    ];
+    for (let i = 0; i < fireEmberPositions.length; i++) {
+      const [ex, ey, ez] = fireEmberPositions[i];
+      const ember = new THREE.Mesh(emberGeo, i % 2 === 0 ? fireHotMat : fireOuterMat);
+      ember.position.set(ex, ey, ez);
+      ember.scale.set(0.85, 1.55, 0.85);
+      fireOverlay.add(ember);
+    }
+
+    // === 2. FROST OVERLAY (angular faceted cyan/white crystal spikes + 4 small floating frost shards) ===
+    const frostOverlay = new THREE.Group();
+    frostOverlay.visible = false;
+    const frostCyanMat = new THREE.MeshStandardMaterial({
+      color: 0x38bdf8,
+      emissive: 0x0284c7,
+      emissiveIntensity: 1.2,
+      roughness: 0.14,
+      metalness: 0.22,
+      flatShading: true,
+    });
+    const frostWhiteMat = new THREE.MeshStandardMaterial({
+      color: 0xf0f9ff,
+      emissive: 0x7dd3fc,
+      emissiveIntensity: 1.35,
+      roughness: 0.1,
+      metalness: 0.15,
+      flatShading: true,
+    });
+    const frostSpikeGeo = new THREE.ConeGeometry(0.025, 0.145, 4);
+    const frostShardGeo = new THREE.OctahedronGeometry(0.016, 0);
+
+    const frostSpikeSpecs: Array<{
+      x: number;
+      y: number;
+      z: number;
+      rz: number;
+      sy: number;
+      white: boolean;
+    }> = [
+      { x: -0.058, y: 0.22, z: 0.004, rz: 0.58, sy: 0.98, white: true },
+      { x: 0.058, y: 0.25, z: -0.004, rz: -0.58, sy: 0.98, white: false },
+      { x: -0.062, y: 0.39, z: -0.004, rz: 0.64, sy: 1.18, white: false },
+      { x: 0.062, y: 0.45, z: 0.004, rz: -0.64, sy: 1.2, white: true },
+      { x: -0.058, y: 0.59, z: 0.004, rz: 0.54, sy: 1.1, white: true },
+      { x: 0.058, y: 0.65, z: -0.004, rz: -0.54, sy: 1.1, white: false },
+      { x: -0.048, y: 0.78, z: 0, rz: 0.4, sy: 0.9, white: false },
+      { x: 0.048, y: 0.82, z: 0, rz: -0.4, sy: 0.9, white: true },
+    ];
+    for (const spikeSpec of frostSpikeSpecs) {
+      const spike = new THREE.Mesh(
+        frostSpikeGeo,
+        spikeSpec.white ? frostWhiteMat : frostCyanMat
+      );
+      spike.position.set(spikeSpec.x, spikeSpec.y, spikeSpec.z);
+      spike.rotation.z = spikeSpec.rz;
+      spike.scale.set(1.0, spikeSpec.sy, 0.68);
+      frostOverlay.add(spike);
+    }
+    const frostShardPositions: Array<[number, number, number]> = [
+      [-0.104, 0.34, 0.018],
+      [0.104, 0.52, 0.014],
+      [-0.095, 0.68, -0.016],
+      [0.092, 0.29, -0.018],
+    ];
+    for (let i = 0; i < frostShardPositions.length; i++) {
+      const [fx, fy, fz] = frostShardPositions[i];
+      const shard = new THREE.Mesh(frostShardGeo, i % 2 === 0 ? frostWhiteMat : frostCyanMat);
+      shard.position.set(fx, fy, fz);
+      shard.rotation.set(0.4, 0.6, 0.3);
+      frostOverlay.add(shard);
+    }
+
+    // === 3. LIGHTNING OVERLAY (jagged bright yellow-white low-poly zigzag bolts wrapping around the blade + 4 tiny electric spark octahedra) ===
+    const lightningOverlay = new THREE.Group();
+    lightningOverlay.visible = false;
+    const lightningBoltMat = new THREE.MeshStandardMaterial({
+      color: 0xfef08a,
+      emissive: 0xfacc15,
+      emissiveIntensity: 2.2,
+      roughness: 0.14,
+      metalness: 0.08,
+      flatShading: true,
+    });
+    const lightningSparkBlueMat = new THREE.MeshStandardMaterial({
+      color: 0x60a5fa,
+      emissive: 0x3b82f6,
+      emissiveIntensity: 1.9,
+      roughness: 0.16,
+      metalness: 0.1,
+      flatShading: true,
+    });
+    const boltSegGeo = new THREE.BoxGeometry(0.015, 0.15, 0.015);
+    const sparkGeo = new THREE.OctahedronGeometry(0.015, 0);
+
+    const boltSegSpecs: Array<{
+      x: number;
+      y: number;
+      z: number;
+      rx: number;
+      ry: number;
+      rz: number;
+      sy: number;
+    }> = [
+      // Lower wrap front-left -> front-right
+      { x: 0.0, y: 0.24, z: 0.023, rx: 0.12, ry: 0.1, rz: -0.78, sy: 1.08 },
+      // Side-right upward jagged kink
+      { x: 0.058, y: 0.34, z: 0.002, rx: -0.58, ry: 0.0, rz: 0.24, sy: 0.95 },
+      // Mid wrap back-right -> back-left
+      { x: 0.0, y: 0.44, z: -0.023, rx: -0.1, ry: 0.0, rz: 0.75, sy: 1.1 },
+      // Side-left upward jagged kink
+      { x: -0.058, y: 0.54, z: 0.002, rx: 0.56, ry: 0.0, rz: -0.22, sy: 0.98 },
+      // Upper-mid wrap front-left -> front-right
+      { x: 0.0, y: 0.64, z: 0.023, rx: 0.12, ry: 0.0, rz: -0.74, sy: 1.05 },
+      // Upper-right back kink
+      { x: 0.05, y: 0.74, z: -0.004, rx: -0.45, ry: 0.0, rz: 0.35, sy: 0.9 },
+      // Mid-front counter zigzag fork
+      { x: -0.018, y: 0.47, z: 0.025, rx: 0.08, ry: 0.0, rz: 0.62, sy: 0.9 },
+      { x: 0.02, y: 0.79, z: 0.02, rx: 0.1, ry: 0.0, rz: 0.55, sy: 0.78 },
+    ];
+    for (const b of boltSegSpecs) {
+      const seg = new THREE.Mesh(boltSegGeo, lightningBoltMat);
+      seg.position.set(b.x, b.y, b.z);
+      seg.rotation.set(b.rx, b.ry, b.rz);
+      seg.scale.set(1.0, b.sy, 1.0);
+      lightningOverlay.add(seg);
+    }
+    const lightningSparkPositions: Array<[number, number, number]> = [
+      [-0.095, 0.3, 0.022],
+      [0.098, 0.47, -0.02],
+      [-0.09, 0.64, -0.018],
+      [0.09, 0.76, 0.022],
+    ];
+    for (let i = 0; i < lightningSparkPositions.length; i++) {
+      const [lx, ly, lz] = lightningSparkPositions[i];
+      const spark = new THREE.Mesh(
+        sparkGeo,
+        i % 2 === 0 ? lightningBoltMat : lightningSparkBlueMat
+      );
+      spark.position.set(lx, ly, lz);
+      spark.scale.set(0.85, 1.4, 0.85);
+      lightningOverlay.add(spark);
+    }
+
     swordPivot.add(
       grip,
       pommel,
@@ -3134,9 +3354,136 @@ export class ArcaneWorldEngine {
       blade,
       fuller,
       bladeTip,
-      auraBlade
+      auraBlade,
+      fireOverlay,
+      frostOverlay,
+      lightningOverlay
     );
+
+    swordGroup.userData = {
+      bladeCoreMat,
+      bladeAuraMat,
+      fireOverlay,
+      frostOverlay,
+      lightningOverlay,
+    };
+
     return swordGroup;
+  }
+
+  private applyArcaneSwordVisualElement(element: SwordElementId | null) {
+    const groups = [this.arcaneSwordGroup, this.leftArcaneSwordGroup];
+    let coreColor = 0xe0f2fe;
+    let coreEmissive = 0x38bdf8;
+    let coreEmissiveIntensity = 2.15;
+    let auraColor = 0x38bdf8;
+    let auraOpacity = 0.38;
+    let lightColor = 0x38bdf8;
+
+    if (element === 'fire') {
+      coreColor = 0xff6b00;
+      coreEmissive = 0xea580c;
+      coreEmissiveIntensity = 1.55;
+      auraColor = 0xfde047;
+      auraOpacity = 0.24;
+      lightColor = 0xff6b00;
+    } else if (element === 'frost') {
+      coreColor = 0xe0f2fe;
+      coreEmissive = 0x38bdf8;
+      coreEmissiveIntensity = 1.75;
+      auraColor = 0x38bdf8;
+      auraOpacity = 0.36;
+      lightColor = 0x38bdf8;
+    } else if (element === 'lightning') {
+      coreColor = 0x818cf8;
+      coreEmissive = 0x4f46e5;
+      coreEmissiveIntensity = 1.65;
+      auraColor = 0x60a5fa;
+      auraOpacity = 0.26;
+      lightColor = 0xfacc15;
+    }
+
+    for (const grp of groups) {
+      if (!grp || !grp.userData) continue;
+      const { bladeCoreMat, bladeAuraMat, fireOverlay, frostOverlay, lightningOverlay } =
+        grp.userData as {
+          bladeCoreMat?: THREE.MeshStandardMaterial;
+          bladeAuraMat?: THREE.MeshBasicMaterial;
+          fireOverlay?: THREE.Group;
+          frostOverlay?: THREE.Group;
+          lightningOverlay?: THREE.Group;
+        };
+      if (bladeCoreMat) {
+        bladeCoreMat.color.setHex(coreColor);
+        bladeCoreMat.emissive.setHex(coreEmissive);
+        bladeCoreMat.emissiveIntensity = coreEmissiveIntensity;
+      }
+      if (bladeAuraMat) {
+        bladeAuraMat.color.setHex(auraColor);
+        bladeAuraMat.opacity = auraOpacity;
+      }
+      if (fireOverlay) fireOverlay.visible = element === 'fire';
+      if (frostOverlay) frostOverlay.visible = element === 'frost';
+      if (lightningOverlay) lightningOverlay.visible = element === 'lightning';
+    }
+
+    if (this.wandTipLight) {
+      this.wandTipLight.color.setHex(lightColor);
+    }
+  }
+
+  public infuseArcaneSwordElement(element: SwordElementId): boolean {
+    if (!this.activeArcaneSword || this.activeArcaneSword.remainingSec <= 0) {
+      return false;
+    }
+    this.activeArcaneSword.element = element;
+    this.applyArcaneSwordVisualElement(element);
+
+    this.camera.getWorldDirection(_forward);
+    _forward.normalize();
+    const burstPos = _v1.copy(this.camera.position).addScaledVector(_forward, 2.35);
+    burstPos.y -= 0.32;
+
+    if (element === 'fire') {
+      this.spawnParticles(burstPos, 0xff6b00, 10, 3.4);
+      this.spawnParticles(burstPos, 0xfde047, 6, 2.8);
+      audioEngine.playSpellCast('incendio', 95);
+      this.lastCastBanner = {
+        spellName: '🔥 Меч усилен Огнём! (+20% урона и поджог)',
+        qualityPercent: 100,
+        damage: calculateInfusedSwordSlashDamage(this.activeArcaneSword.slashDamage, 'fire'),
+        detail: '',
+        color: '#f97316',
+        timestamp: performance.now(),
+      };
+    } else if (element === 'frost') {
+      this.spawnParticles(burstPos, 0x38bdf8, 10, 3.4);
+      this.spawnParticles(burstPos, 0xe0f2fe, 6, 2.8);
+      audioEngine.playSpellCast('glacius', 95);
+      this.lastCastBanner = {
+        spellName: '❄️ Меч усилен Морозом! (замедление врагов)',
+        qualityPercent: 100,
+        damage: this.activeArcaneSword.slashDamage,
+        detail: '',
+        color: '#38bdf8',
+        timestamp: performance.now(),
+      };
+    } else {
+      this.spawnParticles(burstPos, 0xfacc15, 10, 3.6);
+      this.spawnParticles(burstPos, 0x818cf8, 6, 3.0);
+      audioEngine.playSpellCast('expelliarmus', 95);
+      this.lastCastBanner = {
+        spellName: '⚡ Меч усилен Молнией! (+40% урона)',
+        qualityPercent: 100,
+        damage: calculateInfusedSwordSlashDamage(this.activeArcaneSword.slashDamage, 'lightning'),
+        detail: '',
+        color: '#facc15',
+        timestamp: performance.now(),
+      };
+    }
+
+    this.pushHudSnapshot();
+    return true;
   }
 
   public hasActiveArcaneSword(): boolean {
@@ -3176,8 +3523,10 @@ export class ArcaneWorldEngine {
       swingAnimTimer: 0,
       swingDir: 1,
       swingHand: 'right',
+      element: null,
       warningSoundPlayed: false,
     };
+    this.applyArcaneSwordVisualElement(null);
     this.wandMountGroup.visible = false;
     this.arcaneSwordGroup.visible = true;
     if (this.leftArcaneSwordGroup) {
@@ -3196,7 +3545,7 @@ export class ArcaneWorldEngine {
       spellName: dualWield
         ? `⚔️⚔️ Два Магических Меча призваны (${opts.durationSec.toFixed(1)}с · урон ${opts.slashDamage} · удар раз в 0.7с · Вправо [ПКМ] — правая рука, Влево [ПКМ] — левая рука)!`
         : `🗡️ Магический Меч призван (${opts.durationSec.toFixed(1)}с · урон ${opts.slashDamage}${
-            opts.ignitesOnHit ? ' · Поджог' : ''
+            opts.level >= 4 ? ' · Голос [R]: Огонь/Мороз/Молния' : ''
           })! Зажмите [ПКМ] и ведите влево/вправо!`,
       qualityPercent: opts.qualityPercent,
       damage: opts.slashDamage,
@@ -3211,6 +3560,7 @@ export class ArcaneWorldEngine {
     if (!this.activeArcaneSword) return;
     this.activeArcaneSword = null;
     audioEngine.stopArcaneSwordExpiringSound();
+    this.applyArcaneSwordVisualElement(null);
     if (this.arcaneSwordGroup) {
       this.arcaneSwordGroup.visible = false;
       this.arcaneSwordGroup.rotation.set(0, 0, 0);
@@ -3273,14 +3623,35 @@ export class ArcaneWorldEngine {
     if (flatFwd.lengthSq() < 0.001) flatFwd.set(0, 0, -1);
     flatFwd.normalize();
 
+    const element = this.activeArcaneSword.element;
     const slashPos = _v1.copy(this.camera.position).addScaledVector(_forward, 1.85);
-    this.spawnParticles(slashPos, 0x38bdf8, 22, 6.5);
-    if (this.activeArcaneSword.ignitesOnHit) {
-      this.spawnParticles(slashPos, 0xf97316, 14, 5.5);
+    if (element === 'fire') {
+      this.spawnParticles(slashPos, 0xff6b00, 22, 6.5);
+      this.spawnParticles(slashPos, 0xfde047, 12, 5.5);
+    } else if (element === 'frost') {
+      this.spawnParticles(slashPos, 0x38bdf8, 22, 6.5);
+      this.spawnParticles(slashPos, 0xe0f2fe, 12, 5.5);
+    } else if (element === 'lightning') {
+      this.spawnParticles(slashPos, 0xfacc15, 22, 7.0);
+      this.spawnParticles(slashPos, 0x818cf8, 12, 6.0);
+    } else {
+      this.spawnParticles(slashPos, 0x38bdf8, 22, 6.5);
+      if (this.activeArcaneSword.ignitesOnHit) {
+        this.spawnParticles(slashPos, 0xf97316, 14, 5.5);
+      }
     }
 
+    const hitColorHex =
+      element === 'fire'
+        ? 0xff6b00
+        : element === 'frost'
+        ? 0x38bdf8
+        : element === 'lightning'
+        ? 0xfacc15
+        : 0x38bdf8;
+
     let hitCount = 0;
-    const dmg = this.activeArcaneSword.slashDamage;
+    const dmg = calculateInfusedSwordSlashDamage(this.activeArcaneSword.slashDamage, element);
     for (const enemy of this.enemies) {
       if (enemy.state === 'ko') continue;
       if (enemy.burrowTimer && enemy.burrowTimer > 0) continue;
@@ -3292,10 +3663,19 @@ export class ArcaneWorldEngine {
         const dot = toEnemy.dot(flatFwd);
         if (dot >= 0.25 || dist <= 2.4) {
           const knock = toEnemy.clone().multiplyScalar(9.5);
-          if (this.activeArcaneSword.ignitesOnHit) {
+          if (element === 'fire') {
+            enemy.burnTimer = Math.max(enemy.burnTimer, 3.5);
+            this.spawnParticles(_v4.copy(enemy.position).setY(1.2), 0xff6b00, 14, 5.5);
+          } else if (element === 'frost') {
+            enemy.freezeTimer = Math.max(enemy.freezeTimer, GLACIUS_SLOW_DURATION_SEC);
+            this.spawnParticles(_v4.copy(enemy.position).setY(1.2), 0x38bdf8, 14, 5.5);
+          } else if (element === 'lightning') {
+            this.spawnParticles(_v4.copy(enemy.position).setY(1.2), 0xfacc15, 14, 6.5);
+            this.spawnParticles(_v4.copy(enemy.position).setY(1.2), 0x60a5fa, 8, 5.5);
+          } else if (this.activeArcaneSword.ignitesOnHit) {
             enemy.burnTimer = Math.max(enemy.burnTimer, 3.0);
           }
-          this.damageEnemy(enemy, dmg, knock, 0x38bdf8, false, 'arcane_sword');
+          this.damageEnemy(enemy, dmg, knock, hitColorHex, false, 'arcane_sword');
           hitCount++;
         }
       }
@@ -3322,12 +3702,16 @@ export class ArcaneWorldEngine {
     // Check Elemental Rune Buttons in melee range too
     for (const btn of this.runeButtons) {
       if (btn.activated) continue;
-      if (
-        btn.position.distanceTo(slashPos) < 2.2 &&
-        this.activeArcaneSword.ignitesOnHit &&
-        btn.spec.requiredSpellId === 'incendio'
-      ) {
-        this.activateRuneButton(btn.id, false);
+      if (btn.position.distanceTo(slashPos) < 2.2) {
+        const matchesFire =
+          (element === 'fire' || this.activeArcaneSword.ignitesOnHit) &&
+          btn.spec.requiredSpellId === 'incendio';
+        const matchesFrost = element === 'frost' && btn.spec.requiredSpellId === 'glacius';
+        const matchesLightning =
+          element === 'lightning' && btn.spec.requiredSpellId === 'expelliarmus';
+        if (matchesFire || matchesFrost || matchesLightning) {
+          this.activateRuneButton(btn.id, false);
+        }
       }
     }
 
@@ -3339,14 +3723,30 @@ export class ArcaneWorldEngine {
         : dir > 0
         ? 'вправо →'
         : '← влево';
+      const elementTag =
+        element === 'fire'
+          ? ' 🔥 + Поджог!'
+          : element === 'frost'
+          ? ' ❄️ + Замедление!'
+          : element === 'lightning'
+          ? ' ⚡ +40% Молния!'
+          : this.activeArcaneSword.ignitesOnHit
+          ? ' + Поджог!'
+          : '';
+      const bannerColor =
+        element === 'fire'
+          ? '#f97316'
+          : element === 'frost'
+          ? '#38bdf8'
+          : element === 'lightning'
+          ? '#facc15'
+          : '#38bdf8';
       this.lastCastBanner = {
-        spellName: `🗡️ Удар Магическим Мечом (${handLabel}): ${dmg} ур.${
-          this.activeArcaneSword.ignitesOnHit ? ' + Поджог!' : ''
-        }`,
+        spellName: `🗡️ Удар Магическим Мечом (${handLabel}): ${dmg} ур.${elementTag}`,
         qualityPercent: 100,
         damage: dmg,
         detail: '',
-        color: '#38bdf8',
+        color: bannerColor,
         timestamp: performance.now(),
       };
     }
@@ -4273,6 +4673,7 @@ export class ArcaneWorldEngine {
     if (this.labyrinthStage === 0) {
       this.stage0StepIndex = 0;
       this.stage0Completed = false;
+      this.stage0VoiceCastDone = false;
       this.stage0PrepState = {
         active: false,
         completed: false,
@@ -5827,19 +6228,15 @@ export class ArcaneWorldEngine {
     return wallActor;
   }
 
-  /**
-   * Spawns the next 1-by-1 enemy on Stage 0 (Уровень 0) or pauses at Step 12 for the mandatory Campfire/Wall/Potion/Food preparation gate.
-   */
-  private spawnNextStage0Enemy() {
+  public notifyStage0VoiceCast() {
     if (this.mapMode !== 'labyrinth' || this.labyrinthStage !== 0) return;
-    const spec = getStage0StepSpec(this.stage0StepIndex);
-    if (!spec) {
-      this.stage0Completed = true;
+    if (this.stage0VoiceCastDone) return;
+    this.stage0VoiceCastDone = true;
+    if (this.stage0Completed) {
       if (this.finishPortalGroup) {
         this.finishPortalGroup.visible = true;
       }
       this.spawnParticles(_v1.copy(this.labyrinthGoalPos).setY(2.5), 0x38bdf8, 42, 7.5);
-      audioEngine.playVictoryFanfare();
       this.lastCastBanner = {
         spellName: '🌀 Уровень 0 пройден! Открылся Портал на 1-й уровень Лабиринта — войдите в него!',
         qualityPercent: 100,
@@ -5848,6 +6245,47 @@ export class ArcaneWorldEngine {
         color: '#22c55e',
         timestamp: performance.now(),
       };
+    }
+    audioEngine.playVictoryFanfare();
+    this.pushHudSnapshot();
+  }
+
+  /**
+   * Spawns the next 1-by-1 enemy on Stage 0 (Уровень 0) or pauses at Step 12 for the mandatory Campfire/Wall/Potion/Food preparation gate.
+   */
+  private spawnNextStage0Enemy() {
+    if (this.mapMode !== 'labyrinth' || this.labyrinthStage !== 0) return;
+    const spec = getStage0StepSpec(this.stage0StepIndex);
+    if (!spec) {
+      this.stage0Completed = true;
+      if (this.stage0VoiceCastDone) {
+        if (this.finishPortalGroup) {
+          this.finishPortalGroup.visible = true;
+        }
+        this.spawnParticles(_v1.copy(this.labyrinthGoalPos).setY(2.5), 0x38bdf8, 42, 7.5);
+        audioEngine.playVictoryFanfare();
+        this.lastCastBanner = {
+          spellName: '🌀 Уровень 0 пройден! Открылся Портал на 1-й уровень Лабиринта — войдите в него!',
+          qualityPercent: 100,
+          damage: 0,
+          detail: '',
+          color: '#22c55e',
+          timestamp: performance.now(),
+        };
+      } else {
+        if (this.finishPortalGroup) {
+          this.finishPortalGroup.visible = false;
+        }
+        this.lastCastBanner = {
+          spellName:
+            '🎙️ Почти готово! Зажмите [R] (или 🎤) и произнесите любое заклинание голосом хотя бы 1 раз, чтобы открыть портал на 1-й уровень!',
+          qualityPercent: 100,
+          damage: 0,
+          detail: '',
+          color: '#f59e0b',
+          timestamp: performance.now(),
+        };
+      }
       this.pushHudSnapshot();
       return;
     }
@@ -12829,23 +13267,33 @@ export class ArcaneWorldEngine {
 
       // Check if player reached the Labyrinth Finish Portal!
       if (
-        (this.labyrinthStage !== 0 || this.stage0Completed) &&
+        (this.labyrinthStage !== 0 || (this.stage0Completed && this.stage0VoiceCastDone)) &&
         this.playerPos.distanceTo(this.labyrinthGoalPos) < 5.5 &&
         this.mode === 'playing'
       ) {
         // Cannot enter the Portal until the Stage Boss is defeated! ("нельзя пройти в портал пока не убил главного босста уровня")
-        if (!isStageBossDefeated(this.enemies, this.labyrinthStage, this.stage0Completed)) {
+        if (
+          !isStageBossDefeated(
+            this.enemies,
+            this.labyrinthStage,
+            this.stage0Completed,
+            this.stage0VoiceCastDone
+          )
+        ) {
           const pushBack = _v2.copy(this.playerPos).sub(this.labyrinthGoalPos);
           pushBack.y = 0;
           if (pushBack.lengthSq() < 0.01) pushBack.set(0, 0, 1);
           pushBack.normalize().multiplyScalar(6.0);
           this.playerPos.copy(this.labyrinthGoalPos).add(pushBack);
           this.lastCastBanner = {
-            spellName: '🔒 Портал запечатан! Сначала победите главного Босса уровня!',
+            spellName:
+              this.labyrinthStage === 0 && !this.stage0VoiceCastDone
+                ? '🎙️ Почти готово! Зажмите [R] (или 🎤) и произнесите любое заклинание голосом хотя бы 1 раз, чтобы открыть портал на 1-й уровень!'
+                : '🔒 Портал запечатан! Сначала победите главного Босса уровня!',
             qualityPercent: 100,
             damage: 0,
             detail: '',
-            color: '#ef4444',
+            color: this.labyrinthStage === 0 ? '#f59e0b' : '#ef4444',
             timestamp: performance.now(),
           };
         } else if (this.labyrinthStage === 0) {
@@ -16386,6 +16834,7 @@ export class ArcaneWorldEngine {
             ignitesOnHit: this.activeArcaneSword.ignitesOnHit,
             stuns: this.activeArcaneSword.stuns,
             stunsOnHitSec: this.activeArcaneSword.stunsOnHitSec,
+            element: this.activeArcaneSword.element,
           }
         : null,
       playerFearTimeLeft: Number(this.playerFearTimer.toFixed(1)),
@@ -16416,9 +16865,12 @@ export class ArcaneWorldEngine {
               phase: (Math.min(4, Math.floor(this.stage0StepIndex / 4) + 1) as 1 | 2 | 3 | 4),
               waitingForPrep: this.stage0PrepState.active && !this.stage0PrepState.completed,
               completed: this.stage0Completed,
+              voiceCastDone: this.stage0VoiceCastDone,
               prepState: { ...this.stage0PrepState },
               activeBanner: this.stage0Completed
-                ? '🌀 Уровень 0 пройден! Впереди открылся Портал на 1-й уровень Лабиринта — войдите в него!'
+                ? this.stage0VoiceCastDone
+                  ? '🌀 Уровень 0 пройден! Впереди открылся Портал на 1-й уровень Лабиринта — войдите в него!'
+                  : '🎙️ Почти готово! Зажмите [R] (или 🎤) и произнесите любое заклинание голосом хотя бы 1 раз, чтобы открыть портал на 1-й уровень!'
                 : this.stage0PrepState.active && !this.stage0PrepState.completed
                 ? STAGE_0_PREP_BANNER
                 : this.stage0StepIndex < 2

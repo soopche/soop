@@ -24,6 +24,24 @@ export type SpellId =
   | 'campfire_teleport'
   | 'cooldown_reset';
 
+export type SwordElementId = 'fire' | 'frost' | 'lightning';
+
+export function resolveSwordVoiceInfusionElement(spellId: SpellId): SwordElementId | null {
+  if (spellId === 'incendio') return 'fire';
+  if (spellId === 'glacius') return 'frost';
+  if (spellId === 'expelliarmus') return 'lightning';
+  return null;
+}
+
+export function calculateInfusedSwordSlashDamage(
+  baseSlashDamage: number,
+  element: SwordElementId | null
+): number {
+  if (element === 'fire') return Math.round(baseSlashDamage * 1.2);
+  if (element === 'lightning') return Math.round(baseSlashDamage * 1.4);
+  return baseSlashDamage;
+}
+
 export type ReagentId =
   | 'ancient_wood'
   | 'mandrake_root'
@@ -196,7 +214,7 @@ export type CastInputMode = 'quick' | 'voice' | 'drawn' | 'voice_and_drawn';
  * [6] Рост (engorgio)
  * [7] Лечение (vera_verto)
  * [8] Меч (arcane_sword)
- * [Ё] Прыжок (teleport)
+ * [~] Прыжок (teleport)
  * [F] Домой (campfire_teleport)
  * [G] Перезарядка способностей (cooldown_reset — самый последний после [F])
  */
@@ -214,10 +232,152 @@ export const SPELL_ORDER: SpellId[] = [
   'cooldown_reset',
 ];
 
-export function getSpellHotkeyLabel(spellId: SpellId): string {
+export type KeybindActionId =
+  | SpellId
+  | 'voice'
+  | 'quickCast'
+  | 'campfire'
+  | 'wall'
+  | 'dismantleWall'
+  | 'healPotion'
+  | 'manaPotion'
+  | 'eatFood'
+  | 'inventory'
+  | 'spellsTab'
+  | 'questsTab'
+  | 'radar'
+  | 'pause';
+
+export type KeybindMap = Record<KeybindActionId, string>;
+
+export const KEYBINDS_STORAGE_KEY = 'vox_arcanum_keybinds_v1';
+export const ALT_AIM_OPTS_STORAGE_KEY = 'vox_arcanum_alt_aim_opts_v1';
+export const ESC_FULLSCREEN_EXIT_MS = 2000;
+
+export const DEFAULT_KEYBINDS_WIN: KeybindMap = {
+  incendio: 'Digit1',
+  glacius: 'Digit2',
+  expelliarmus: 'Digit3',
+  stupefy: 'Digit4',
+  wingardium: 'Digit5',
+  engorgio: 'Digit6',
+  vera_verto: 'Tab',
+  arcane_sword: 'CapsLock',
+  teleport: 'Backquote',
+  campfire_teleport: 'KeyF',
+  cooldown_reset: 'KeyG',
+  voice: 'KeyR',
+  quickCast: 'Space',
+  campfire: 'KeyC',
+  wall: 'KeyB',
+  dismantleWall: 'KeyN',
+  healPotion: 'KeyZ',
+  manaPotion: 'KeyX',
+  eatFood: 'KeyV',
+  inventory: 'KeyI',
+  spellsTab: 'KeyU',
+  questsTab: 'KeyY',
+  radar: 'KeyM',
+  pause: 'KeyP',
+};
+
+export const DEFAULT_KEYBINDS_MAC: KeybindMap = {
+  ...DEFAULT_KEYBINDS_WIN,
+  arcane_sword: 'KeyQ',
+  vera_verto: 'Digit7',
+  teleport: 'Backquote',
+  pause: 'KeyP',
+};
+
+export const KEYBIND_ACTION_META: ReadonlyArray<{
+  id: KeybindActionId;
+  label: string;
+  group: 'spells' | 'actions';
+}> = [
+  { id: 'incendio', label: 'Заклинание: Огонь', group: 'spells' },
+  { id: 'glacius', label: 'Заклинание: Мороз', group: 'spells' },
+  { id: 'expelliarmus', label: 'Заклинание: Удар', group: 'spells' },
+  { id: 'stupefy', label: 'Заклинание: Стоп', group: 'spells' },
+  { id: 'wingardium', label: 'Заклинание: Лети', group: 'spells' },
+  { id: 'engorgio', label: 'Заклинание: Рост', group: 'spells' },
+  { id: 'vera_verto', label: 'Заклинание: Лечение', group: 'spells' },
+  { id: 'arcane_sword', label: 'Заклинание: Меч', group: 'spells' },
+  { id: 'teleport', label: 'Заклинание: Прыжок', group: 'spells' },
+  { id: 'campfire_teleport', label: 'Заклинание: Домой', group: 'spells' },
+  { id: 'cooldown_reset', label: 'Заклинание: Перезарядка', group: 'spells' },
+  { id: 'voice', label: 'Микрофон (Голос)', group: 'actions' },
+  { id: 'quickCast', label: 'Быстрый каст (20%)', group: 'actions' },
+  { id: 'campfire', label: 'Поставить костёр', group: 'actions' },
+  { id: 'wall', label: 'Построить стену', group: 'actions' },
+  { id: 'dismantleWall', label: 'Сломать стену', group: 'actions' },
+  { id: 'healPotion', label: 'Зелье здоровья', group: 'actions' },
+  { id: 'manaPotion', label: 'Зелье маны', group: 'actions' },
+  { id: 'eatFood', label: 'Съесть еду', group: 'actions' },
+  { id: 'inventory', label: 'Инвентарь / Артефакты', group: 'actions' },
+  { id: 'spellsTab', label: 'Заклинания (Гримуар)', group: 'actions' },
+  { id: 'questsTab', label: 'Квесты (Гримуар)', group: 'actions' },
+  { id: 'radar', label: 'Мини-радар (вкл/выкл)', group: 'actions' },
+  { id: 'pause', label: 'Пауза / Настройки', group: 'actions' },
+];
+
+export function formatKeyCodeLabel(code: string): string {
+  if (!code) return '?';
+  if (code === 'Backquote') return '~';
+  if (code === 'CapsLock') return 'Caps';
+  if (code === 'Space') return 'Space';
+  if (code === 'Tab') return 'Tab';
+  if (code === 'Escape') return 'Esc';
+  if (code === 'Enter' || code === 'NumpadEnter') return 'Enter';
+  if (code === 'Backspace') return 'Bksp';
+  if (code === 'ShiftLeft' || code === 'ShiftRight') return 'Shift';
+  if (code === 'AltLeft' || code === 'AltRight') return 'Alt';
+  if (code === 'ControlLeft' || code === 'ControlRight') return 'Ctrl';
+  if (code === 'MetaLeft' || code === 'MetaRight') return 'Cmd';
+  if (code === 'BracketLeft') return '[';
+  if (code === 'BracketRight') return ']';
+  if (code === 'Minus') return '-';
+  if (code === 'Equal') return '=';
+  if (code === 'Semicolon') return ';';
+  if (code === 'Quote') return "'";
+  if (code === 'Comma') return ',';
+  if (code === 'Period') return '.';
+  if (code === 'Slash') return '/';
+  if (code === 'Backslash') return '\\';
+  if (code === 'ArrowUp') return '↑';
+  if (code === 'ArrowDown') return '↓';
+  if (code === 'ArrowLeft') return '←';
+  if (code === 'ArrowRight') return '→';
+  if (/^Digit[0-9]$/.test(code)) return code.slice(5);
+  if (/^Key[A-Z]$/.test(code)) return code.slice(3);
+  if (/^Numpad[0-9]$/.test(code)) return `Num${code.slice(6)}`;
+  return code;
+}
+
+export function sanitizeKeybinds(
+  raw: unknown,
+  fallback: KeybindMap = DEFAULT_KEYBINDS_WIN
+): KeybindMap {
+  const result: KeybindMap = { ...fallback };
+  if (!raw || typeof raw !== 'object') return result;
+  const src = raw as Record<string, unknown>;
+  for (const key of Object.keys(DEFAULT_KEYBINDS_WIN) as KeybindActionId[]) {
+    const val = src[key];
+    if (typeof val === 'string' && val.trim().length > 0 && val.length <= 24) {
+      result[key] = val.trim();
+    }
+  }
+  return result;
+}
+
+export function getSpellHotkeyLabel(
+  spellId: SpellId,
+  keybinds?: Partial<Record<KeybindActionId, string>>
+): string {
+  const customCode = keybinds?.[spellId];
+  if (customCode) return formatKeyCodeLabel(customCode);
   if (spellId === 'vera_verto') return 'Tab';
   if (spellId === 'arcane_sword') return 'Caps';
-  if (spellId === 'teleport') return 'Ё';
+  if (spellId === 'teleport') return '~';
   if (spellId === 'campfire_teleport') return 'F';
   if (spellId === 'cooldown_reset') return 'G';
   const idx = SPELL_ORDER.indexOf(spellId);
@@ -1457,6 +1617,10 @@ export const SPELLS: Record<SpellId, SpellDef> = {
       'луч',
       'сбей',
       'бой',
+      'молния',
+      'ток',
+      'разряд',
+      'гроза',
       'экспеллиармус',
       'экспелиармус',
       'expelliarmus',
@@ -1605,7 +1769,7 @@ export const SPELLS: Record<SpellId, SpellDef> = {
     latinName: 'Gladius Arcanus',
     roleClue: 'Магический Меч [8] · Удары ПКМ влево/вправо (раз в 1с, на 6 ур. 2 меча раз в 0.7с) · КД 60с',
     description:
-      'Призывает большой Магический Меч для ударов на средней дистанции движением ПКМ вправо или влево. Упрощённый жест в одну линию: верхний клинок и ручка без гарды. Длительность: 3с [Пробел], 10с [Голос], 7–20с [Рисунок]. Урон: 10 [Пробел], 29 [Голос], 20–40 [Рисунок]. На 4 ур. поджигает, на 6 ур. появляется второй меч в левую руку (вправо — бьёт правая рука, влево — левая рука, урон раз в 0.7 сек). Перезарядка 60 сек.',
+      'Призывает большой Магический Меч для ударов на средней дистанции движением ПКМ вправо или влево. Упрощённый жест в одну линию: верхний клинок и ручка без гарды. Длительность: 3с [Пробел], 10с [Голос], 7–20с [Рисунок]. Урон: 10 [Пробел], 29 [Голос], 20–40 [Рисунок]. С 4 ур. можно голосом [R] усилить меч стихией: «Огонь» (+20% урона и поджог), «Мороз» (замедление врагов) или «Молния»/«Ток» (+40% урона)! На 6 ур. появляется второй меч в левую руку (вправо — бьёт правая рука, влево — левая рука, урон раз в 0.7 сек). Перезарядка 60 сек.',
     voiceTriggers: [
       'меч',
       'мечь',
@@ -1640,7 +1804,7 @@ export const SPELLS: Record<SpellId, SpellDef> = {
     name: 'Телепорт',
     shortWord: 'Прыжок',
     latinName: 'Appareo',
-    roleClue: 'Скачок на пол + Взрыв · КД 10с (от рисунка быстрее) · [Ё]',
+    roleClue: 'Скачок на пол + Взрыв · КД 10с (от рисунка быстрее) · [~]',
     description:
       'Мгновенно переносит вас в видимую точку на полу (не работает сквозь стены и за пределы зала) и наносит взрывной урон в радиусе 6м! Качество рисунка Круга и прокачка увеличивают урон, дальность и сокращают перезарядку (голос дает 18 урона и среднюю перезарядку).',
     voiceTriggers: ['прыжок', 'телепорт', 'блинк', 'скачок', 'шаг', 'круг', 'teleport', 'blink'],
@@ -1793,6 +1957,20 @@ export const INITIAL_QUESTS: QuestDef[] = [
     claimed: false,
     rewardXp: 12,
     rewardStat: '+12 Опыта (Обучение · только опыт)',
+  },
+  {
+    id: 'quest_stage0_voice',
+    category: 'magic',
+    title: 'Уровень 0: Голос Мага (Обязательно)',
+    description:
+      'Скастуйте хотя бы 1 заклинание голосом [R] или 🎤 на 0-м уровне, чтобы открыть портал на 1-й уровень.',
+    eventType: 'cast_voice',
+    targetCount: 1,
+    currentCount: 0,
+    completed: false,
+    claimed: false,
+    rewardXp: 10,
+    rewardStat: '+10 Опыта (Обучение · только опыт)',
   },
   {
     id: 'quest_stage0_clear',
@@ -2258,7 +2436,7 @@ export const INITIAL_QUESTS: QuestDef[] = [
     id: 'quest_teleport_casts_12',
     category: 'magic',
     title: 'Владыка Пространственных Врат (3–4 ур.)',
-    description: 'Совершите 12 боевых прыжков заклинанием «Телепорт» [Ё] при прохождении глубоких уровней Лабиринта.',
+    description: 'Совершите 12 боевых прыжков заклинанием «Телепорт» [~] при прохождении глубоких уровней Лабиринта.',
     eventType: 'cast_teleport',
     targetCount: 12,
     currentCount: 0,
@@ -2739,11 +2917,11 @@ export function matchVoiceSpell(transcript: string): {
   const fuzzyMap: Array<{ pattern: RegExp; id: SpellId; quality: number }> = [
     { pattern: /(?:^|\s)(?:огон|жар|пыл|инсен|incen|огн|фаер)/i, id: 'incendio', quality: 95 },
     { pattern: /(?:^|\s)(?:лет|лит|взлет|полет|тян|щит|верх|вингар|левиос|wingar|levio)/i, id: 'wingardium', quality: 95 },
-    { pattern: /(?:^|\s)(?:удар|луч|сбей|экспел|expel|обезор)/i, id: 'expelliarmus', quality: 95 },
+    { pattern: /(?:^|\s)(?:удар|луч|сбей|экспел|expel|обезор|молн|ток|разряд|гроз)/i, id: 'expelliarmus', quality: 95 },
     { pattern: /(?:^|\s)(?:стоп|сон|цеп|замр|остолб|ступеф|stupe)/i, id: 'stupefy', quality: 95 },
     { pattern: /(?:^|\s)(?:хил|леч|сердц|жизн|эписк|episk|heal)/i, id: 'vera_verto', quality: 95 },
     { pattern: /(?:^|\s)(?:рост|сил|мощ|энгорг|engorg|увелич)/i, id: 'engorgio', quality: 95 },
-    { pattern: /(?:^|\s)(?:лед|хлад|ине|мороз|глаци|glaci)/i, id: 'glacius', quality: 95 },
+    { pattern: /(?:^|\s)(?:лед|льд|хлад|ине|мороз|глаци|glaci)/i, id: 'glacius', quality: 95 },
     { pattern: /(?:^|\s)(?:меч|клин|экскал|глади|sword)/i, id: 'arcane_sword', quality: 95 },
     { pattern: /(?:^|\s)(?:прыж|телеп|блинк|скач|шаг|telep|blink)/i, id: 'teleport', quality: 95 },
     { pattern: /(?:^|\s)(?:домо|дом|возвр|верн|очаг|спирал)/i, id: 'campfire_teleport', quality: 95 },
@@ -7405,10 +7583,15 @@ export function getStage5SpawnSpecs(): Stage5EntitySpawnSpec {
 export function isStageBossDefeated(
   enemies: Array<{ archetype: string; state: string; hp: number }>,
   stage: LabyrinthStageId,
-  stage0Completed = false
+  stage0Completed = false,
+  stage0VoiceCastDone = true
 ): boolean {
   if (stage === 0) {
-    return stage0Completed && enemies.every((e) => e.state === 'ko' || e.hp <= 0);
+    return (
+      stage0Completed &&
+      stage0VoiceCastDone &&
+      enemies.every((e) => e.state === 'ko' || e.hp <= 0)
+    );
   }
   if (stage === 5) {
     const wormBosses = enemies.filter((e) => isStage5WormBossArchetype(e.archetype));
@@ -8055,18 +8238,51 @@ export function computePlayerVitalsAfterXpGain(params: {
   };
 }
 
-export type ControlSchemeId = 'classic' | 'alternative' | 'mobile';
+export type ControlSchemeId = 'alt_aim' | 'alternative' | 'mobile';
+
+export interface AltAimOptions {
+  modifierKey: 'alt' | 'shift';
+  lmbQuickCast: boolean;
+  sensitivity: 0.7 | 1.0 | 1.4;
+}
+
+export const DEFAULT_ALT_AIM_OPTIONS: AltAimOptions = {
+  modifierKey: 'alt',
+  lmbQuickCast: true,
+  sensitivity: 1.0,
+};
+
+export function sanitizeAltAimOptions(raw: unknown): AltAimOptions {
+  if (!raw || typeof raw !== 'object') return { ...DEFAULT_ALT_AIM_OPTIONS };
+  const obj = raw as Record<string, unknown>;
+  const modifierKey: 'alt' | 'shift' = obj.modifierKey === 'shift' ? 'shift' : 'alt';
+  const lmbQuickCast = typeof obj.lmbQuickCast === 'boolean' ? obj.lmbQuickCast : true;
+  const sensitivity: 0.7 | 1.0 | 1.4 =
+    obj.sensitivity === 0.7 || obj.sensitivity === 1.4 ? obj.sensitivity : 1.0;
+  return { modifierKey, lmbQuickCast, sensitivity };
+}
+
+export function migrateControlScheme(
+  saved: string | null,
+  isTouchDevice: boolean
+): ControlSchemeId {
+  if (saved === 'classic') return 'alt_aim';
+  if (saved === 'alt_aim' || saved === 'alternative' || saved === 'mobile') {
+    return saved;
+  }
+  return isTouchDevice ? 'mobile' : 'alt_aim';
+}
 
 export const ALTERNATIVE_QUICK_CAST_QUALITY = 20;
 
 /**
  * Resolves the effective cast mode and gesture accuracy based on the active control scheme.
- * - Quick casts ([Space] or short click/tap without drawing) in 'classic', 'alternative',
+ * - Quick casts ([Space] or short click/tap without drawing) in 'alt_aim', 'alternative',
  *   and 'mobile' modes evaluate as 'quick' at 20% spell power (ALTERNATIVE_QUICK_CAST_QUALITY = 20).
  * - Leaves 'voice' and 'drawn' / 'voice_and_drawn' untouched.
  */
 export function resolveControlSchemeCastParams(params: {
-  controlScheme: ControlSchemeId;
+  controlScheme: ControlSchemeId | 'classic';
   rawCastMode: CastInputMode;
   rawGestureAccuracy: number;
 }): {

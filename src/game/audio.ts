@@ -1270,9 +1270,27 @@ export interface VoiceRecognitionCallbacks {
   onStatusChange: (listening: boolean, supported: boolean, error?: string) => void;
 }
 
+export function mapVoiceRecognitionError(errCode: string): string | undefined {
+  switch (errCode) {
+    case 'not-allowed':
+    case 'service-not-allowed':
+      return '🎤 Нет доступа к микрофону (проверьте разрешения браузера)';
+    case 'audio-capture':
+      return '🎤 Микрофон не найден';
+    case 'network':
+      return '🎤 Ошибка сети распознавания речи';
+    case 'no-speech':
+      return '🎤 Речь не распознана — говорите громче';
+    case 'aborted':
+      return undefined;
+    default:
+      return undefined;
+  }
+}
+
 /**
  * Push-To-Talk Voice Spell Recognizer:
- * Never listens continuously in the background! Only opens microphone when the player holds/presses Push-To-Talk [V].
+ * Never listens continuously in the background! Only opens microphone when the player holds/presses Push-To-Talk [R].
  */
 export class VoiceSpellRecognizer {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -1299,11 +1317,32 @@ export class VoiceSpellRecognizer {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const SpeechRec = (w.SpeechRecognition || w.webkitSpeechRecognition) as any;
     if (!SpeechRec) {
+      this.isListening = false;
+      this.recognition = null;
       this.callbacks.onStatusChange(false, false, 'Web Speech API недоступен');
       return;
     }
 
-    if (this.isListening) return;
+    // Safely abort and clear any stale previous recognition instance so isListening can never get stuck true
+    if (this.recognition) {
+      const prev = this.recognition;
+      this.recognition = null;
+      this.isListening = false;
+      try {
+        prev.onstart = null;
+        prev.onresult = null;
+        prev.onerror = null;
+        prev.onend = null;
+        prev.abort();
+      } catch {
+        try {
+          prev.stop();
+        } catch {
+          // Ignore cleanup errors from stale SpeechRecognition instance
+        }
+      }
+    }
+    this.isListening = false;
     this.hasDispatchedThisSession = false;
     this.lastMatchedResultIdx = -1;
     this.lastSpellDispatchMs = 0;
@@ -1381,38 +1420,50 @@ export class VoiceSpellRecognizer {
         if (this.recognition !== rec) return;
         const errCode = String(event?.error || '');
         this.isListening = false;
-        if (errCode === 'not-allowed' || errCode === 'service-not-allowed') {
-          this.callbacks.onStatusChange(
-            false,
-            true,
-            'Микрофон заблокирован браузером — используйте кнопки слов'
-          );
-        } else {
+        this.recognition = null;
+        if (errCode === 'aborted') {
           this.callbacks.onStatusChange(false, true);
+          return;
         }
+        console.warn('[VoxVoice]', errCode);
+        const msg = mapVoiceRecognitionError(errCode);
+        this.callbacks.onStatusChange(false, true, msg);
       };
 
       rec.onend = () => {
         if (this.recognition !== rec) return;
         // Never auto-restart on silence in continuousMode (avoids endless Android OS beeps)
         this.isListening = false;
+        this.recognition = null;
         this.callbacks.onStatusChange(false, true);
       };
 
       rec.start();
-    } catch {
+    } catch (err) {
+      console.warn('[VoxVoice]', err);
       this.isListening = false;
-      this.callbacks.onStatusChange(false, true, 'Не удалось включить микрофон');
+      this.recognition = null;
+      this.callbacks.onStatusChange(false, true, '🎤 Не удалось включить микрофон');
     }
   }
 
   public stop() {
+    const prev = this.recognition;
     this.isListening = false;
-    if (this.recognition) {
+    this.recognition = null;
+    if (prev) {
       try {
-        this.recognition.stop();
+        prev.onstart = null;
+        prev.onresult = null;
+        prev.onerror = null;
+        prev.onend = null;
+        prev.stop();
       } catch {
-        // Ignore
+        try {
+          prev.abort();
+        } catch {
+          // Ignore
+        }
       }
     }
     this.callbacks.onStatusChange(false, this.isSupported());

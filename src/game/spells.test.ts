@@ -201,6 +201,9 @@ import {
   MAX_CORE_SPECIALIZED_SPELLS,
   EXTRA_SPELL_SPECIALIZATION_SURCHARGE,
   getTotalReagentCount,
+  SwordElementId,
+  resolveSwordVoiceInfusionElement,
+  calculateInfusedSwordSlashDamage,
 } from './spells';
 
 test('SPELL_ORDER includes [1..8], [Ё] Teleport, [F] Домой, and [G] Перезарядка (Cooldown Reset), updated shortWords, and CAMPFIRE_WOOD_COST is 3', () => {
@@ -866,8 +869,8 @@ test('Two-tier spell upgrade economy (Lv1-3 common-only without surcharge, Lv4-6
   }
 });
 
-test('47 categorized quests (including Stage 0 tutorial + combo quests, Stage 3-5 elite quests, Bosses 1-5, Walls, and Flawless Run) require manual claimQuestReward', () => {
-  assert.equal(INITIAL_QUESTS.length, 47);
+test('48 categorized quests (including Stage 0 tutorial + voice + combo quests, Stage 3-5 elite quests, Bosses 1-5, Walls, and Flawless Run) require manual claimQuestReward', () => {
+  assert.equal(INITIAL_QUESTS.length, 48);
   const categories = new Set(INITIAL_QUESTS.map((q) => q.category));
   assert.deepEqual(
     Array.from(categories).sort(),
@@ -2228,10 +2231,11 @@ test('Stage 0 (Уровень 0) provides compact training room, 16 sequential 1
     true
   );
 
-  // Stage 0 quests award only small XP and zero reagents (now 5 quests including quest_stage0_combos)
+  // Stage 0 quests award only small XP and zero reagents (now 6 quests including quest_stage0_combos and quest_stage0_voice)
   const stage0Quests = INITIAL_QUESTS.filter((q) => q.id.startsWith('quest_stage0_'));
-  assert.equal(stage0Quests.length, 5);
+  assert.equal(stage0Quests.length, 6);
   assert.equal(stage0Quests.some((q) => q.id === 'quest_stage0_combos' && q.targetCount === 4), true);
+  assert.equal(stage0Quests.some((q) => q.id === 'quest_stage0_voice' && q.targetCount === 1 && q.eventType === 'cast_voice' && q.rewardXp === 10), true);
   for (const q of stage0Quests) {
     assert.ok(q.rewardXp > 0 && q.rewardXp <= 20);
     assert.equal(q.rewardReagents, undefined);
@@ -2591,6 +2595,54 @@ test('Ambient critter reagents (bird_meat & scarab_meat) and expanded Health Pot
   // bird_meat & scarab_meat are never consumed as spell upgrade resources
   const critterOnly = { ...zeroInv, bird_meat: 25, scarab_meat: 25 };
   assert.deepEqual(getSpellUpgradeResourceCounts(critterOnly), { common: 0, rare: 0, trophy: 0 });
+});
+
+test('Elemental Arcane Sword voice infusion (Fire/Frost/Lightning), expelliarmus lightning voice triggers, and Stage 0 mandatory voice gate', () => {
+  // 1. Expelliarmus matches Молния / Ток / Разряд / Гроза
+  assert.equal(matchVoiceSpell('молния').spellId, 'expelliarmus');
+  assert.equal(matchVoiceSpell('ток').spellId, 'expelliarmus');
+  assert.equal(matchVoiceSpell('разряд').spellId, 'expelliarmus');
+  assert.equal(matchVoiceSpell('гроза').spellId, 'expelliarmus');
+  assert.equal(matchVoiceSpell('молнией ударь').spellId, 'expelliarmus');
+  assert.equal(matchVoiceSpell('грозовой разряд').spellId, 'expelliarmus');
+
+  // 2. Sword elemental infusion mapping & damage scaling
+  const fireEl: SwordElementId | null = resolveSwordVoiceInfusionElement('incendio');
+  const frostEl: SwordElementId | null = resolveSwordVoiceInfusionElement('glacius');
+  const lightningEl: SwordElementId | null = resolveSwordVoiceInfusionElement('expelliarmus');
+  assert.equal(fireEl, 'fire');
+  assert.equal(frostEl, 'frost');
+  assert.equal(lightningEl, 'lightning');
+  assert.equal(resolveSwordVoiceInfusionElement('stupefy'), null);
+  assert.equal(resolveSwordVoiceInfusionElement('arcane_sword'), null);
+
+  assert.equal(calculateInfusedSwordSlashDamage(40, null), 40);
+  assert.equal(calculateInfusedSwordSlashDamage(40, 'frost'), 40);
+  assert.equal(calculateInfusedSwordSlashDamage(40, 'fire'), 48); // +20%
+  assert.equal(calculateInfusedSwordSlashDamage(40, 'lightning'), 56); // +40%
+
+  // 3. Stage 0 mandatory voice cast quest and portal gate
+  const voiceQuest = INITIAL_QUESTS.find((q) => q.id === 'quest_stage0_voice');
+  assert.ok(voiceQuest, 'quest_stage0_voice must exist in INITIAL_QUESTS');
+  assert.equal(voiceQuest!.eventType, 'cast_voice');
+  assert.equal(voiceQuest!.targetCount, 1);
+  assert.equal(voiceQuest!.rewardXp, 10);
+
+  const afterVoice = advanceQuestProgress(INITIAL_QUESTS, [{ type: 'cast_voice', amount: 1 }]);
+  assert.equal(
+    afterVoice.newlyCompleted.some((q) => q.id === 'quest_stage0_voice'),
+    true
+  );
+
+  // Stage 0 boss defeated gate requires BOTH stage0Completed AND stage0VoiceCastDone
+  assert.equal(isStageBossDefeated([], 0, true, false), false);
+  assert.equal(isStageBossDefeated([], 0, false, true), false);
+  assert.equal(isStageBossDefeated([], 0, true, true), true);
+  assert.equal(isStageBossDefeated([], 0, true), true); // default stage0VoiceCastDone = true
+  assert.equal(
+    isStageBossDefeated([{ archetype: 'rat_swarmer', state: 'seek', hp: 10 }], 0, true, true),
+    false
+  );
 });
 
 

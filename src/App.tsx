@@ -37,6 +37,8 @@ import {
   SPELLS,
   SPELL_ORDER,
   TameableSpeciesId,
+  matchVoiceSpell,
+  resolveSwordVoiceInfusionElement,
   getSpellUpgradeRequirements,
   canUpgradeSpell,
   spendUpgradeRequirements,
@@ -47,6 +49,20 @@ import {
   getPetTrainingStepCost,
   getSpellCooldownForLevel,
   getSpellHotkeyLabel,
+  KeybindActionId,
+  KeybindMap,
+  KEYBINDS_STORAGE_KEY,
+  ALT_AIM_OPTS_STORAGE_KEY,
+  ESC_FULLSCREEN_EXIT_MS,
+  DEFAULT_KEYBINDS_WIN,
+  DEFAULT_KEYBINDS_MAC,
+  KEYBIND_ACTION_META,
+  formatKeyCodeLabel,
+  sanitizeKeybinds,
+  AltAimOptions,
+  DEFAULT_ALT_AIM_OPTIONS,
+  sanitizeAltAimOptions,
+  migrateControlScheme,
   LABYRINTH_MULTIPLAYER_MODES,
   LabyrinthMultiplayerMode,
   LabyrinthStageId,
@@ -298,6 +314,7 @@ interface SpellDockGridProps {
   compactMobile?: boolean;
   spellOrder?: readonly SpellId[];
   isMobileTouch?: boolean;
+  keybinds?: KeybindMap;
 }
 
 const SpellDockGrid = memo(
@@ -310,6 +327,7 @@ const SpellDockGrid = memo(
     compactMobile = false,
     spellOrder = SPELL_ORDER,
     isMobileTouch = false,
+    keybinds,
   }: SpellDockGridProps) {
     const svgPointsBySpell = useMemo(() => {
       const map = {} as Record<SpellId, string>;
@@ -331,7 +349,7 @@ const SpellDockGrid = memo(
       const maxCd = getSpellCooldownForLevel(spId, spellLevels[spId] || 1);
       const onCooldown = cd > 0.05;
       const svgPoints = svgPointsBySpell[spId];
-      const hotkeyLabel = getSpellHotkeyLabel(spId);
+      const hotkeyLabel = getSpellHotkeyLabel(spId, keybinds);
 
       return (
         <button
@@ -544,17 +562,66 @@ export default function App() {
     typeof window !== 'undefined' ? window.innerWidth < 768 : false
   );
   const [graphicsQuality, setGraphicsQuality] = useState<GraphicsQuality>('high');
+  const isMacPlatform =
+    typeof navigator !== 'undefined' &&
+    /mac|iphone|ipad|ipod/i.test(navigator.platform || navigator.userAgent || '');
   const [controlScheme, setControlScheme] = useState<ControlSchemeId>(() => {
     try {
       const saved = localStorage.getItem('vox_arcanum_control_scheme_v1');
-      if (saved === 'classic' || saved === 'alternative' || saved === 'mobile') {
-        return saved;
+      const migrated = migrateControlScheme(saved, isTouchDevice);
+      if (saved === 'classic') {
+        localStorage.setItem('vox_arcanum_control_scheme_v1', migrated);
       }
-      return isTouchDevice ? 'mobile' : 'alternative';
+      return migrated;
     } catch {
-      return isTouchDevice ? 'mobile' : 'alternative';
+      return isTouchDevice ? 'mobile' : 'alt_aim';
     }
   });
+  const [keybinds, setKeybinds] = useState<KeybindMap>(() => {
+    try {
+      const raw = localStorage.getItem(KEYBINDS_STORAGE_KEY);
+      if (raw) {
+        return sanitizeKeybinds(JSON.parse(raw), DEFAULT_KEYBINDS_WIN);
+      }
+    } catch {
+      // Ignore storage errors
+    }
+    return { ...DEFAULT_KEYBINDS_WIN };
+  });
+  const [keybindPreset, setKeybindPreset] = useState<'win' | 'mac' | 'custom'>(() => {
+    try {
+      const raw = localStorage.getItem(KEYBINDS_STORAGE_KEY);
+      if (raw) {
+        const parsed = sanitizeKeybinds(JSON.parse(raw), DEFAULT_KEYBINDS_WIN);
+        if (
+          parsed.arcane_sword === DEFAULT_KEYBINDS_MAC.arcane_sword &&
+          parsed.vera_verto === DEFAULT_KEYBINDS_MAC.vera_verto
+        ) {
+          return 'mac';
+        }
+      }
+    } catch {
+      // Ignore
+    }
+    return 'win';
+  });
+  const [listeningKeybindAction, setListeningKeybindAction] = useState<KeybindActionId | null>(null);
+  const [altAimOpts, setAltAimOpts] = useState<AltAimOptions>(() => {
+    try {
+      const raw = localStorage.getItem(ALT_AIM_OPTS_STORAGE_KEY);
+      if (raw) {
+        return sanitizeAltAimOptions(JSON.parse(raw));
+      }
+    } catch {
+      // Ignore storage errors
+    }
+    return { ...DEFAULT_ALT_AIM_OPTIONS };
+  });
+  const altAimHeldRef = useRef(false);
+  const escHoldStartMsRef = useRef<number | null>(null);
+  const escHoldIntervalRef = useRef<number | null>(null);
+  const escHoldCompletedRef = useRef(false);
+  const [escHoldProgress, setEscHoldProgress] = useState(0);
   const [joyKnobOffset, setJoyKnobOffset] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
   const [roomInputCode, setRoomInputCode] = useState('');
 
@@ -647,6 +714,8 @@ export default function App() {
 
   // Push-To-Talk Voice Recognition State ([R] key)
   const [micListening, setMicListening] = useState(false);
+  const micListeningRef = useRef(false);
+  const micStartedByKeyRef = useRef(false);
   const [voiceSpellMatched, setVoiceSpellMatched] = useState(false);
   const voiceMatchTimerRef = useRef<number | null>(null);
   const [hitMarkerActive, setHitMarkerActive] = useState(false);
@@ -776,6 +845,8 @@ export default function App() {
     selfPlayerId,
     pvpPlayerName,
     controlScheme,
+    keybinds,
+    altAimOpts,
     reagentInventory,
     craftedPotions,
     cookedFoods,
@@ -799,6 +870,8 @@ export default function App() {
       selfPlayerId,
       pvpPlayerName,
       controlScheme,
+      keybinds,
+      altAimOpts,
       reagentInventory,
       craftedPotions,
       cookedFoods,
@@ -821,6 +894,8 @@ export default function App() {
     selfPlayerId,
     pvpPlayerName,
     controlScheme,
+    keybinds,
+    altAimOpts,
     reagentInventory,
     craftedPotions,
     cookedFoods,
@@ -835,10 +910,99 @@ export default function App() {
     setToastMessage(msg);
   }, []);
 
+  const isDesktopMouseLook = (scheme: ControlSchemeId) =>
+    scheme === 'alt_aim' || scheme === 'alternative';
+
+  const isAltAimModifierCode = (code: string, mod: 'alt' | 'shift') =>
+    mod === 'shift'
+      ? code === 'ShiftLeft' || code === 'ShiftRight'
+      : code === 'AltLeft' || code === 'AltRight';
+
+  const lockEscapeKeyForFullscreen = useCallback(() => {
+    try {
+      const nav = navigator as unknown as {
+        keyboard?: { lock?: (keys?: string[]) => Promise<void> };
+      };
+      nav.keyboard?.lock?.(['Escape'])?.catch?.(() => {});
+    } catch {
+      // Ignore browsers without Keyboard Lock API
+    }
+  }, []);
+
+  const unlockKeyboardForFullscreen = useCallback(() => {
+    try {
+      const nav = navigator as unknown as {
+        keyboard?: { unlock?: () => void };
+      };
+      nav.keyboard?.unlock?.();
+    } catch {
+      // Ignore
+    }
+  }, []);
+
+  const persistKeybinds = useCallback((next: KeybindMap) => {
+    stateRef.current.keybinds = next;
+    setKeybinds(next);
+    try {
+      localStorage.setItem(KEYBINDS_STORAGE_KEY, JSON.stringify(next));
+    } catch {
+      // Ignore storage errors
+    }
+  }, []);
+
+  const applyKeybindPreset = useCallback(
+    (preset: 'win' | 'mac') => {
+      const next = preset === 'mac' ? { ...DEFAULT_KEYBINDS_MAC } : { ...DEFAULT_KEYBINDS_WIN };
+      setKeybindPreset(preset);
+      setListeningKeybindAction(null);
+      persistKeybinds(next);
+      showToast(
+        preset === 'mac'
+          ? '🍎 Применён пресет клавиш macOS (Меч: [Q], Лечение: [7], Пауза: [P])'
+          : '🪟 Применён стандартный пресет клавиш Windows'
+      );
+    },
+    [persistKeybinds, showToast]
+  );
+
+  const rebindKeyAction = useCallback(
+    (actionId: KeybindActionId, nextCode: string) => {
+      const current = stateRef.current.keybinds;
+      const prevCode = current[actionId];
+      const next: KeybindMap = { ...current, [actionId]: nextCode };
+      // If another action already uses this physical key, swap cleanly so no action becomes unbound
+      for (const otherId of Object.keys(current) as KeybindActionId[]) {
+        if (otherId !== actionId && current[otherId] === nextCode) {
+          next[otherId] = prevCode;
+          break;
+        }
+      }
+      setKeybindPreset('custom');
+      setListeningKeybindAction(null);
+      persistKeybinds(next);
+      showToast(`⌨️ Назначена клавиша [${formatKeyCodeLabel(nextCode)}]`);
+    },
+    [persistKeybinds, showToast]
+  );
+
+  const updateAltAimOpts = useCallback((patch: Partial<AltAimOptions>) => {
+    setAltAimOpts((prev) => {
+      const next = sanitizeAltAimOptions({ ...prev, ...patch });
+      stateRef.current.altAimOpts = next;
+      try {
+        localStorage.setItem(ALT_AIM_OPTS_STORAGE_KEY, JSON.stringify(next));
+      } catch {
+        // Ignore storage errors
+      }
+      return next;
+    });
+  }, []);
+
   const handleSelectControlScheme = useCallback(
     (scheme: ControlSchemeId) => {
       setControlScheme(scheme);
       stateRef.current.controlScheme = scheme;
+      altAimHeldRef.current = false;
       setJoyKnobOffset({ x: 0, y: 0 });
       activeJoyPointerIdRef.current = null;
       activeLookPointerIdRef.current = null;
@@ -856,9 +1020,9 @@ export default function App() {
       showToast(
         scheme === 'mobile'
           ? '📱 Включено Сенсорное управление (Телефон)'
-          : scheme === 'alternative'
-          ? '⚡ Включено Основное управление (Лёгкое): поворот камеры мышью без [ЛКМ], клик [ЛКМ]/[Пробел] — каст 20%, зажать [ПКМ] — рисование руны от жёлтой точки!'
-          : '🪄 Включено Классическое управление (дополнительный режим)'
+          : scheme === 'alt_aim'
+          ? '🎯 Включён режим Alt-Aim: обзор мышью, [ПКМ] рисует руну, удержание [Alt] во время [ПКМ] позволяет доводить камеру без потери рисунка!'
+          : '⚡ Включён режим Лёгкое управление: обзор мышью, [ПКМ] рисует руну от жёлтой точки!'
       );
     },
     [showToast]
@@ -874,7 +1038,7 @@ export default function App() {
 
   const tryEngageAlternativePointerLock = useCallback(() => {
     if (
-      stateRef.current.controlScheme !== 'alternative' ||
+      !isDesktopMouseLook(stateRef.current.controlScheme) ||
       stateRef.current.gameState !== 'playing' ||
       stateRef.current.grimoireOpen
     ) {
@@ -898,7 +1062,7 @@ export default function App() {
     }
   }, []);
 
-  // Continuous edge-turn fallback in Alternative mode when Pointer Lock is not active so the mouse NEVER hits a dead stop at the screen edge!
+  // Continuous edge-turn fallback in desktop mouse-look modes when Pointer Lock is not active so the mouse NEVER hits a dead stop at the screen edge!
   useEffect(() => {
     let rafId = 0;
     let lastTs = performance.now();
@@ -906,8 +1070,9 @@ export default function App() {
       const dt = Math.min(0.05, Math.max(0.001, (now - lastTs) / 1000));
       lastTs = now;
       const isLocked = typeof document !== 'undefined' && document.pointerLockElement !== null;
+      const scheme = stateRef.current.controlScheme;
       if (
-        stateRef.current.controlScheme === 'alternative' &&
+        isDesktopMouseLook(scheme) &&
         stateRef.current.gameState === 'playing' &&
         !stateRef.current.grimoireOpen &&
         !isDrawingGestureRef.current &&
@@ -916,7 +1081,8 @@ export default function App() {
       ) {
         const { yawRate, pitchRate } = altEdgeTurnRef.current;
         if (yawRate !== 0 || pitchRate !== 0) {
-          worldRef.current?.rotateCamera(yawRate * dt, pitchRate * dt);
+          const sens = scheme === 'alt_aim' ? stateRef.current.altAimOpts.sensitivity : 1.0;
+          worldRef.current?.rotateCamera(yawRate * dt * sens, pitchRate * dt * sens);
         }
       } else {
         altEdgeTurnRef.current.yawRate = 0;
@@ -928,10 +1094,10 @@ export default function App() {
     return () => cancelAnimationFrame(rafId);
   }, []);
 
-  // Release Pointer Lock automatically when menus/modals open or when switching back to Classic controls
+  // Release Pointer Lock automatically when menus/modals open or when switching to Mobile controls
   useEffect(() => {
     const shouldReleaseLock =
-      controlScheme !== 'alternative' ||
+      !isDesktopMouseLook(controlScheme) ||
       gameState !== 'playing' ||
       grimoireOpen ||
       buildMenuOpen ||
@@ -939,6 +1105,7 @@ export default function App() {
     if (shouldReleaseLock) {
       altEdgeTurnRef.current.yawRate = 0;
       altEdgeTurnRef.current.pitchRate = 0;
+      altAimHeldRef.current = false;
     }
     if (
       shouldReleaseLock &&
@@ -1422,6 +1589,30 @@ export default function App() {
       const world = worldRef.current;
       if (!world) return;
 
+      const st = stateRef.current;
+
+      // Lv.4+ Arcane Sword Elemental Voice Infusion: saying Fire/Frost/Lightning infuses the active sword without switching spell or firing a projectile!
+      if (
+        world.hasActiveArcaneSword() &&
+        (st.spellLevels.arcane_sword || 1) >= 4 &&
+        opts.castMode === 'voice'
+      ) {
+        const infusionEl = resolveSwordVoiceInfusionElement(opts.spellId);
+        if (infusionEl) {
+          world.infuseArcaneSwordElement(infusionEl);
+          world.notifyStage0VoiceCast();
+          recordQuestEvents([{ type: 'cast_voice', amount: 1 }]);
+          showToast(
+            infusionEl === 'fire'
+              ? '🔥 Меч усилен Огнём!'
+              : infusionEl === 'frost'
+              ? '❄️ Меч усилен Морозом!'
+              : '⚡ Меч усилен Молнией!'
+          );
+          return;
+        }
+      }
+
       // Enforce Arcane Sword spell control rules:
       // - Only VOICE [R] can cast spells while keeping the Arcane Sword active, except Wingardium («Лети»).
       // - Drawing or quick-casting another spell dismisses the Arcane Sword immediately!
@@ -1441,7 +1632,6 @@ export default function App() {
         }
       }
 
-      const st = stateRef.current;
       const spell = SPELLS[opts.spellId];
       const isUnlocked =
         st.playerLevel >= spell.unlockLevel || st.equippedStaffId === 'staff_frost_dragon';
@@ -1511,6 +1701,7 @@ export default function App() {
           opts.gestureAccuracy > 0;
 
         if (isVoice) {
+          world.notifyStage0VoiceCast();
           castEvents.push({ type: 'cast_voice', amount: 1 });
         }
         if (isDrawn) {
@@ -2009,33 +2200,91 @@ export default function App() {
     };
 
     // Initialize Push-To-Talk Voice Spell Recognizer ([R] key)
-    const recognizer = new VoiceSpellRecognizer({
-      onSpellRecognized: (spellId, _transcript, quality) => {
-        triggerVoiceMatchFlash();
-        setSelectedSpellId(spellId);
-        pendingVoiceSpellRef.current = {
-          spellId,
-          quality,
-          timestamp: performance.now(),
-        };
-
+    const handleRecognizedVoiceSpell = (
+      spellId: SpellId,
+      _transcript: string,
+      quality: number
+    ) => {
+      triggerVoiceMatchFlash();
+      const isSwordActive = Boolean(worldRef.current?.hasActiveArcaneSword());
+      const swordLvl = stateRef.current.spellLevels.arcane_sword || 1;
+      if (
+        isSwordActive &&
+        swordLvl >= 4 &&
+        (spellId === 'incendio' || spellId === 'glacius' || spellId === 'expelliarmus')
+      ) {
+        const infusionEl =
+          spellId === 'incendio' ? 'fire' : spellId === 'glacius' ? 'frost' : 'lightning';
         if (stateRef.current.gameState === 'playing' && !stateRef.current.grimoireOpen) {
-          triggerSpellCast({
-            spellId,
-            castMode: 'voice',
-            gestureAccuracy: 0,
-            voiceMatched: true,
-            voiceQuality: quality,
-            spokenLabel: SPELLS[spellId].shortWord,
-          });
+          worldRef.current?.infuseArcaneSwordElement(infusionEl);
+          worldRef.current?.notifyStage0VoiceCast();
+          recordQuestEvents([{ type: 'cast_voice', amount: 1 }]);
+          showToast(
+            infusionEl === 'fire'
+              ? '🔥 Меч усилен Огнём!'
+              : infusionEl === 'frost'
+              ? '❄️ Меч усилен Морозом!'
+              : '⚡ Меч усилен Молнией!'
+          );
         }
-      },
+        return;
+      }
+
+      setSelectedSpellId(spellId);
+      pendingVoiceSpellRef.current = {
+        spellId,
+        quality,
+        timestamp: performance.now(),
+      };
+
+      if (stateRef.current.gameState === 'playing' && !stateRef.current.grimoireOpen) {
+        triggerSpellCast({
+          spellId,
+          castMode: 'voice',
+          gestureAccuracy: 0,
+          voiceMatched: true,
+          voiceQuality: quality,
+          spokenLabel: SPELLS[spellId].shortWord,
+        });
+        worldRef.current?.notifyStage0VoiceCast();
+      }
+    };
+
+    const recognizer = new VoiceSpellRecognizer({
+      onSpellRecognized: handleRecognizedVoiceSpell,
       onTranscriptUpdate: () => {},
-      onStatusChange: (listening) => {
+      onStatusChange: (listening, _supported, error) => {
+        micListeningRef.current = listening;
+        if (!listening) {
+          micStartedByKeyRef.current = false;
+        }
         setMicListening(listening);
+        if (error) {
+          showToast(error);
+        }
       },
     });
     voiceRef.current = recognizer;
+
+    (
+      window as unknown as {
+        __voxVoiceTest?: (transcript: string) => boolean;
+        __voxSetSpellLevel?: (spellId: SpellId, level: number) => void;
+      }
+    ).__voxVoiceTest = (transcript: string) => {
+      const matched = matchVoiceSpell(transcript);
+      if (!matched.spellId) return false;
+      handleRecognizedVoiceSpell(matched.spellId, transcript, matched.voiceQuality);
+      return true;
+    };
+    (
+      window as unknown as {
+        __voxSetSpellLevel?: (spellId: SpellId, level: number) => void;
+      }
+    ).__voxSetSpellLevel = (spellId: SpellId, level: number) => {
+      stateRef.current.spellLevels = { ...stateRef.current.spellLevels, [spellId]: level };
+      setSpellLevels((prev) => ({ ...prev, [spellId]: level }));
+    };
 
     const handleBeforeUnload = () => {
       roomSessionRef.current?.dispose();
@@ -2086,19 +2335,39 @@ export default function App() {
   const toggleFullscreen = useCallback(() => {
     if (typeof document === 'undefined') return;
     if (!document.fullscreenElement) {
-      document.documentElement.requestFullscreen?.().catch(() => {});
+      document.documentElement
+        .requestFullscreen?.()
+        .then(() => {
+          lockEscapeKeyForFullscreen();
+        })
+        .catch(() => {});
+      lockEscapeKeyForFullscreen();
     } else {
+      unlockKeyboardForFullscreen();
       document.exitFullscreen?.().catch(() => {});
     }
-  }, []);
+  }, [lockEscapeKeyForFullscreen, unlockKeyboardForFullscreen]);
 
   useEffect(() => {
     const onFsChange = () => {
-      setIsFullscreen(Boolean(document.fullscreenElement));
+      const active = Boolean(document.fullscreenElement);
+      setIsFullscreen(active);
+      if (active) {
+        lockEscapeKeyForFullscreen();
+      } else {
+        unlockKeyboardForFullscreen();
+        if (escHoldIntervalRef.current !== null) {
+          window.clearInterval(escHoldIntervalRef.current);
+          escHoldIntervalRef.current = null;
+        }
+        escHoldStartMsRef.current = null;
+        escHoldCompletedRef.current = false;
+        setEscHoldProgress(0);
+      }
     };
     document.addEventListener('fullscreenchange', onFsChange);
     return () => document.removeEventListener('fullscreenchange', onFsChange);
-  }, []);
+  }, [lockEscapeKeyForFullscreen, unlockKeyboardForFullscreen]);
 
   useEffect(() => {
     if (gameState !== 'title') return;
@@ -2106,11 +2375,16 @@ export default function App() {
       if (document.fullscreenElement) return;
       const target = e.target instanceof HTMLElement ? e.target : null;
       if (target?.closest('[data-testid="title-fullscreen-btn"]')) return;
-      document.documentElement.requestFullscreen?.().catch(() => {});
+      document.documentElement
+        .requestFullscreen?.()
+        .then(() => {
+          lockEscapeKeyForFullscreen();
+        })
+        .catch(() => {});
     };
     window.addEventListener('pointerdown', onFirstTitlePointer, { once: true });
     return () => window.removeEventListener('pointerdown', onFirstTitlePointer);
-  }, [gameState]);
+  }, [gameState, lockEscapeKeyForFullscreen]);
 
   const handleStartGameWithMode = useCallback(
     (
@@ -2122,7 +2396,15 @@ export default function App() {
         document.activeElement.blur();
       }
       if (!document.fullscreenElement) {
-        document.documentElement.requestFullscreen?.().catch(() => {});
+        document.documentElement
+          .requestFullscreen?.()
+          .then(() => {
+            lockEscapeKeyForFullscreen();
+          })
+          .catch(() => {});
+        lockEscapeKeyForFullscreen();
+      } else {
+        lockEscapeKeyForFullscreen();
       }
       if (customLabyrinthMpMode) {
         setLabyrinthMultiplayerMode(customLabyrinthMpMode);
@@ -2147,7 +2429,7 @@ export default function App() {
         );
       }
     },
-    []
+    [lockEscapeKeyForFullscreen]
   );
 
   const handleRestartGame = useCallback(() => {
@@ -2198,25 +2480,30 @@ export default function App() {
   }, []);
 
   // Push-To-Talk Microphone Handler ([R] key or HUD button)
-  const handlePushToTalkTrigger = useCallback(() => {
-    if (!voiceRef.current) return;
-    if (micListening) {
-      voiceRef.current.stop();
-    } else if (voiceRef.current.isSupported()) {
-      voiceRef.current.startPushToTalk();
-    } else {
-      // Fallback in browsers without Web Speech API: cast active spell by voice word
-      const sp = SPELLS[stateRef.current.selectedSpellId];
-      triggerSpellCast({
-        spellId: sp.id,
-        castMode: 'voice',
-        gestureAccuracy: 0,
-        voiceMatched: true,
-        voiceQuality: 100,
-        spokenLabel: sp.shortWord,
-      });
-    }
-  }, [micListening, triggerSpellCast]);
+  const handlePushToTalkTrigger = useCallback(
+    (startedByKey = false) => {
+      if (!voiceRef.current) return;
+      if (micListeningRef.current) {
+        micStartedByKeyRef.current = false;
+        voiceRef.current.stop();
+      } else if (voiceRef.current.isSupported()) {
+        micStartedByKeyRef.current = startedByKey;
+        voiceRef.current.startPushToTalk();
+      } else {
+        // Fallback in browsers without Web Speech API: cast active spell by voice word
+        const sp = SPELLS[stateRef.current.selectedSpellId];
+        triggerSpellCast({
+          spellId: sp.id,
+          castMode: 'voice',
+          gestureAccuracy: 0,
+          voiceMatched: true,
+          voiceQuality: 100,
+          spokenLabel: sp.shortWord,
+        });
+      }
+    },
+    [triggerSpellCast]
+  );
 
   // Build unlit campfire from 3 Firewood (`ancient_wood`); only 1 campfire can exist at a time (new one replaces old)
   const handlePlaceCampfire = useCallback(() => {
@@ -2362,15 +2649,27 @@ export default function App() {
         return;
       }
 
-      if (gameState === 'title' && (e.code === 'Enter' || e.code === 'Space')) {
+      // Interactive Keybind Rebinding capture in Pause -> Controls
+      if (listeningKeybindAction) {
         e.preventDefault();
-        handleStartGameWithMode(mapMode);
+        e.stopPropagation();
+        if (e.code === 'Escape') {
+          setListeningKeybindAction(null);
+          return;
+        }
+        if (!e.repeat && e.code) {
+          rebindKeyAction(listeningKeybindAction, e.code);
+        }
         return;
       }
 
-      if (e.code === 'Escape') {
+      const performShortEscapeAction = () => {
         if (buildMenuOpen) {
           setBuildMenuOpen(false);
+          return;
+        }
+        if (accountModalOpen) {
+          setAccountModalOpen(false);
           return;
         }
         if (grimoireOpen) {
@@ -2379,19 +2678,87 @@ export default function App() {
           return;
         }
         handleTogglePause();
+      };
+
+      const clearEscHold = () => {
+        if (escHoldIntervalRef.current !== null) {
+          window.clearInterval(escHoldIntervalRef.current);
+          escHoldIntervalRef.current = null;
+        }
+        escHoldStartMsRef.current = null;
+        setEscHoldProgress(0);
+      };
+
+      if (gameState === 'title' && (e.code === 'Enter' || e.code === 'Space')) {
+        e.preventDefault();
+        handleStartGameWithMode(mapMode);
         return;
       }
 
-      if (e.code === 'KeyP' && !grimoireOpen && gameState !== 'title') {
+      if (e.code === 'Escape') {
+        if (typeof document !== 'undefined' && document.fullscreenElement) {
+          e.preventDefault();
+          if (e.repeat || escHoldStartMsRef.current !== null) {
+            return;
+          }
+          const startMs = performance.now();
+          escHoldStartMsRef.current = startMs;
+          escHoldCompletedRef.current = false;
+          escHoldIntervalRef.current = window.setInterval(() => {
+            if (escHoldStartMsRef.current === null) return;
+            const elapsed = performance.now() - escHoldStartMsRef.current;
+            if (elapsed >= ESC_FULLSCREEN_EXIT_MS) {
+              clearEscHold();
+              escHoldCompletedRef.current = true;
+              unlockKeyboardForFullscreen();
+              document.exitFullscreen?.().catch(() => {});
+            } else if (elapsed >= 250) {
+              setEscHoldProgress(Math.min(1, elapsed / ESC_FULLSCREEN_EXIT_MS));
+            }
+          }, 30);
+          return;
+        }
+        if (!e.repeat) {
+          performShortEscapeAction();
+        }
+        return;
+      }
+
+      const kb = stateRef.current.keybinds;
+
+      // Alt-Aim modifier tracking (Alt or Shift) while playing
+      if (
+        stateRef.current.controlScheme === 'alt_aim' &&
+        gameState === 'playing' &&
+        !grimoireOpen &&
+        isAltAimModifierCode(e.code, stateRef.current.altAimOpts.modifierKey)
+      ) {
+        e.preventDefault();
+        altAimHeldRef.current = true;
+        return;
+      }
+
+      // Dedicated Pause hotkey (default [P], always works alongside Escape; vital on macOS fullscreen)
+      if (e.code === kb.pause && !grimoireOpen && gameState !== 'title' && !e.repeat) {
+        e.preventDefault();
+        if (buildMenuOpen) {
+          setBuildMenuOpen(false);
+          return;
+        }
+        if (accountModalOpen) {
+          setAccountModalOpen(false);
+          return;
+        }
         handleTogglePause();
         return;
       }
 
       if (
-        (e.code === 'KeyM' || e.key === 'ь' || e.key === 'Ь') &&
+        (e.code === kb.radar ||
+          (kb.radar === 'KeyM' && (e.key === 'ь' || e.key === 'Ь'))) &&
         !e.repeat
       ) {
-        if (e.shiftKey) {
+        if (e.shiftKey && e.code === 'KeyM') {
           e.preventDefault();
           setMuted((prev) => {
             const next = !prev;
@@ -2409,20 +2776,15 @@ export default function App() {
       }
 
       // 5-state progressive [H] HUD visibility cycle:
-      // Step 0 -> Step 1: hide top-right panel
-      // Step 1 -> Step 2: also hide top-left panel
-      // Step 2 -> Step 3: also hide bottom spell dock & [ . ] hint
-      // Step 3 -> Step 4: also hide rune drawing contour canvas (keep crosshair reticle!)
-      // Step 4 -> Step 0: restore full HUD
       if (e.code === 'KeyH' && gameState === 'playing' && !e.repeat) {
         e.preventDefault();
         setHudHideStep((prev) => ((prev + 1) % 5) as 0 | 1 | 2 | 3 | 4);
         return;
       }
 
-      // [I], [U], [Y] Grimoire Tab Hotkeys (Work during gameplay and switch/toggle tabs when Grimoire is open)
+      // Grimoire Tab Hotkeys (default [I], [U], [Y])
       if ((gameState === 'playing' || grimoireOpen) && !e.repeat) {
-        if (e.code === 'KeyI') {
+        if (e.code === kb.inventory) {
           e.preventDefault();
           setBuildMenuOpen(false);
           setShowControlsHelp(false);
@@ -2437,7 +2799,7 @@ export default function App() {
           }
           return;
         }
-        if (e.code === 'KeyU') {
+        if (e.code === kb.spellsTab) {
           e.preventDefault();
           setBuildMenuOpen(false);
           setShowControlsHelp(false);
@@ -2452,7 +2814,7 @@ export default function App() {
           }
           return;
         }
-        if (e.code === 'KeyY') {
+        if (e.code === kb.questsTab) {
           e.preventDefault();
           setBuildMenuOpen(false);
           setShowControlsHelp(false);
@@ -2486,8 +2848,9 @@ export default function App() {
             return;
           }
 
-          // Pressing any action or movement key dismisses the Controls Help overlay immediately and engages Pointer Lock in Alternative mode
-          if (
+          // Pressing any movement or bound action key dismisses Controls Help and engages Pointer Lock in desktop mouse-look modes
+          const isBoundActionKey =
+            Object.values(kb).includes(e.code) ||
             e.code === 'KeyW' ||
             e.code === 'KeyA' ||
             e.code === 'KeyS' ||
@@ -2496,24 +2859,8 @@ export default function App() {
             e.code === 'ArrowDown' ||
             e.code === 'ArrowLeft' ||
             e.code === 'ArrowRight' ||
-            e.code === 'KeyQ' ||
-            e.code === 'KeyT' ||
-            e.code === 'KeyE' ||
-            e.code === 'KeyR' ||
-            e.code === 'KeyF' ||
-            e.code === 'KeyG' ||
-            e.code === 'KeyC' ||
-            e.code === 'KeyB' ||
-            e.code === 'KeyN' ||
-            e.code === 'KeyZ' ||
-            e.code === 'KeyX' ||
-            e.code === 'KeyV' ||
-            e.code === 'Space' ||
-            e.code === 'Backquote' ||
-            e.code === 'Tab' ||
-            e.code === 'CapsLock' ||
-            /^Digit[1-6]$/.test(e.code)
-          ) {
+            e.code === 'KeyE';
+          if (isBoundActionKey) {
             if (showControlsHelp) {
               setShowControlsHelp(false);
             }
@@ -2521,77 +2868,31 @@ export default function App() {
           }
         }
 
-        // Hotkey [Tab] selects Heal ('vera_verto') and prevents browser focus from leaving canvas
-        if (e.code === 'Tab') {
-          e.preventDefault();
-          if (!e.repeat) {
-            handleSelectSpell('vera_verto');
+        // Check all 11 bound Spell selection keys (physical e.code, layout-independent)
+        for (const spId of SPELL_ORDER) {
+          if (e.code === kb[spId]) {
+            e.preventDefault();
+            if (!e.repeat) {
+              handleSelectSpell(spId);
+            }
+            return;
           }
-          return;
-        }
-
-        // Hotkey [CapsLock] selects Arcane Sword ('arcane_sword')
-        if (e.code === 'CapsLock') {
-          e.preventDefault();
-          if (!e.repeat) {
-            handleSelectSpell('arcane_sword');
-          }
-          return;
-        }
-
-        // Hotkey [Ё] (`Backquote`) selects Teleport spell
-        if (
-          e.code === 'Backquote' ||
-          e.key === 'ё' ||
-          e.key === 'Ё' ||
-          e.key === '`' ||
-          e.key === '~'
-        ) {
-          e.preventDefault();
-          handleSelectSpell('teleport');
-          return;
-        }
-
-        // Hotkey [F] (`KeyF`) selects 10th spell: Teleport to Nearest Campfire ('campfire_teleport')
-        if (e.code === 'KeyF' && !e.repeat) {
-          e.preventDefault();
-          handleSelectSpell('campfire_teleport');
-          return;
-        }
-
-        // Hotkey [G] (`KeyG`) selects 11th spell: Cooldown Reset ('cooldown_reset')
-        if (e.code === 'KeyG' && !e.repeat) {
-          e.preventDefault();
-          handleSelectSpell('cooldown_reset');
-          return;
-        }
-
-        // Hotkeys 1..6 select first 6 spells ([1] Огонь .. [6] Рост)
-        const digitMatch = e.code.match(/^Digit([1-6])$/);
-        if (digitMatch) {
-          const idx = Number(digitMatch[1]) - 1;
-          const spId = SPELL_ORDER[idx];
-          if (spId) {
-            handleSelectSpell(spId);
-          }
-          return;
         }
       }
 
       if (gameState === 'playing' && !grimoireOpen) {
-
-        // [R] Push-To-Talk Microphone ONLY (Voice casting is exclusively on [R])
-        if (e.code === 'KeyR' && !e.repeat) {
+        // Push-To-Talk Microphone (default [R])
+        if (e.code === kb.voice && !e.repeat) {
           e.preventDefault();
-          handlePushToTalkTrigger();
+          handlePushToTalkTrigger(true);
           return;
         }
 
-        // [Space] Quick Cast without drawing (in 'alternative' control scheme: 80% combat power or swings active Arcane Sword!)
-        if (e.code === 'Space' && !e.repeat) {
+        // Quick Cast without drawing (default [Space])
+        if (e.code === kb.quickCast && !e.repeat) {
           e.preventDefault();
           if (
-            stateRef.current.controlScheme === 'alternative' &&
+            isDesktopMouseLook(stateRef.current.controlScheme) &&
             worldRef.current?.hasActiveArcaneSword() &&
             stateRef.current.selectedSpellId === 'arcane_sword'
           ) {
@@ -2610,40 +2911,42 @@ export default function App() {
           return;
         }
 
-        // [C] Build Campfire from Firewood (3 Дрова)
-        if (e.code === 'KeyC' && !e.repeat) {
+        // Build Campfire (default [C])
+        if (e.code === kb.campfire && !e.repeat) {
           e.preventDefault();
           handlePlaceCampfire();
           return;
         }
 
-        // [B] Build Wooden Palisade Wall (2 Дрова · builds in 2s · max 12 walls)
-        if (e.code === 'KeyB' && !e.repeat) {
+        // Build Wooden Palisade Wall (default [B])
+        if (e.code === kb.wall && !e.repeat) {
           e.preventDefault();
           handlePlaceWall();
           return;
         }
 
-        // [N] Break / Dismantle Nearest Wooden Wall (+1 Дрова refund)
-        if (e.code === 'KeyN' && !e.repeat) {
+        // Break / Dismantle Nearest Wooden Wall (default [N])
+        if (e.code === kb.dismantleWall && !e.repeat) {
           e.preventDefault();
           handleDismantleWall();
           return;
         }
 
-        // [Z] Drink Health Potion
-        if (e.code === 'KeyZ' && !e.repeat) {
+        // Drink Health Potion (default [Z])
+        if (e.code === kb.healPotion && !e.repeat) {
           e.preventDefault();
           const hpPot = stateRef.current.craftedPotions.find((p) => p.kind === 'health');
           if (hpPot) {
             handleUsePotion(hpPot.id);
           } else {
-            showToast('Нет готового Зелья Здоровья (сварите у костра [I])');
+            showToast(
+              `Нет готового Зелья Здоровья (сварите у костра [${formatKeyCodeLabel(kb.inventory)}])`
+            );
           }
           return;
         }
 
-        // [Shift+X] Upgrade all spells by +1 level (press 5 times to reach max Level 6 for testing)
+        // [Shift+X] Upgrade all spells by +1 level (testing helper)
         if (
           e.shiftKey &&
           (e.code === 'KeyX' ||
@@ -2669,20 +2972,22 @@ export default function App() {
           return;
         }
 
-        // [X] Drink Mana Potion
-        if (e.code === 'KeyX' && !e.shiftKey && !e.repeat) {
+        // Drink Mana Potion (default [X])
+        if (e.code === kb.manaPotion && !e.shiftKey && !e.repeat) {
           e.preventDefault();
           const mpPot = stateRef.current.craftedPotions.find((p) => p.kind === 'mana');
           if (mpPot) {
             handleUsePotion(mpPot.id);
           } else {
-            showToast('Нет готового Зелья Маны (сварите у костра [I])');
+            showToast(
+              `Нет готового Зелья Маны (сварите у костра [${formatKeyCodeLabel(kb.inventory)}])`
+            );
           }
           return;
         }
 
-        // [V] Eat Cooked Rat/Boar/Bear Meal or Roasted Bat
-        if (e.code === 'KeyV' && !e.repeat) {
+        // Eat Cooked Food (default [V])
+        if (e.code === kb.eatFood && !e.repeat) {
           e.preventDefault();
           const food = stateRef.current.cookedFoods[0];
           const batFood = stateRef.current.cookedBatFoods[0];
@@ -2691,12 +2996,14 @@ export default function App() {
           } else if (batFood) {
             handleEatBatFood(batFood.id);
           } else {
-            showToast('Нет готовой еды (приготовьте жаркое у костра [I])');
+            showToast(
+              `Нет готовой еды (приготовьте жаркое у костра [${formatKeyCodeLabel(kb.inventory)}])`
+            );
           }
           return;
         }
 
-        // [O / Щ] Toggle Temporary Test Invulnerability ("добавь временную кнопку неуязвимости на кнопке O щ для тестов, я нажимаю и я полностью неуязвим")
+        // [O / Щ] Toggle Temporary Test Invulnerability
         if (
           (e.code === 'KeyO' ||
             e.key === 'o' ||
@@ -2718,9 +3025,57 @@ export default function App() {
     };
 
     const onKeyUp = (e: KeyboardEvent) => {
-      if (e.code === 'KeyR' && micListening) {
+      if (e.code === 'Escape') {
+        if (escHoldStartMsRef.current !== null) {
+          if (escHoldIntervalRef.current !== null) {
+            window.clearInterval(escHoldIntervalRef.current);
+            escHoldIntervalRef.current = null;
+          }
+          escHoldStartMsRef.current = null;
+          setEscHoldProgress(0);
+          if (!escHoldCompletedRef.current) {
+            if (buildMenuOpen) {
+              setBuildMenuOpen(false);
+            } else if (accountModalOpen) {
+              setAccountModalOpen(false);
+            } else if (grimoireOpen) {
+              setGrimoireOpen(false);
+              worldRef.current?.setMode('playing');
+            } else {
+              handleTogglePause();
+            }
+          }
+        }
+        escHoldCompletedRef.current = false;
+        return;
+      }
+
+      if (
+        e.code === 'AltLeft' ||
+        e.code === 'AltRight' ||
+        e.code === 'ShiftLeft' ||
+        e.code === 'ShiftRight'
+      ) {
+        if (isAltAimModifierCode(e.code, stateRef.current.altAimOpts.modifierKey)) {
+          altAimHeldRef.current = false;
+        }
+      }
+
+      if (e.code === stateRef.current.keybinds.voice && micStartedByKeyRef.current) {
+        micStartedByKeyRef.current = false;
         voiceRef.current?.stop();
       }
+    };
+
+    const onWindowBlur = () => {
+      altAimHeldRef.current = false;
+      if (escHoldIntervalRef.current !== null) {
+        window.clearInterval(escHoldIntervalRef.current);
+        escHoldIntervalRef.current = null;
+      }
+      escHoldStartMsRef.current = null;
+      escHoldCompletedRef.current = false;
+      setEscHoldProgress(0);
     };
 
     const onPointerLockChange = () => {
@@ -2731,9 +3086,11 @@ export default function App() {
           return;
         }
         if (
-          stateRef.current.controlScheme === 'alternative' &&
+          isDesktopMouseLook(stateRef.current.controlScheme) &&
           stateRef.current.gameState === 'playing' &&
-          !stateRef.current.grimoireOpen
+          !stateRef.current.grimoireOpen &&
+          !buildMenuOpen &&
+          !accountModalOpen
         ) {
           handleTogglePause();
         }
@@ -2742,10 +3099,12 @@ export default function App() {
 
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('keyup', onKeyUp);
+    window.addEventListener('blur', onWindowBlur);
     document.addEventListener('pointerlockchange', onPointerLockChange);
     return () => {
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('blur', onWindowBlur);
       document.removeEventListener('pointerlockchange', onPointerLockChange);
     };
   }, [
@@ -2764,13 +3123,15 @@ export default function App() {
     handleStartGameWithMode,
     handleTogglePause,
     handleUsePotion,
+    listeningKeybindAction,
     mapMode,
-    micListening,
+    rebindKeyAction,
     showControlsHelp,
     showToast,
     toggleRadar,
     triggerSpellCast,
     tryEngageAlternativePointerLock,
+    unlockKeyboardForFullscreen,
   ]);
 
   // 10Hz 2D Top-Down Radar Canvas Renderer (only draws while visible and playing)
@@ -3073,7 +3434,8 @@ export default function App() {
   };
 
   const handleMobileVoiceToggle = () => {
-    if (micListening) {
+    micStartedByKeyRef.current = false;
+    if (micListeningRef.current) {
       voiceRef.current?.stop();
     } else {
       voiceRef.current?.startPushToTalk(true);
@@ -3269,7 +3631,7 @@ export default function App() {
       return;
     }
 
-    if (e.button === 2 || e.shiftKey) {
+    if (e.button === 2) {
       e.preventDefault();
       if (showControlsHelp) setShowControlsHelp(false);
       isLookingDragRef.current = false;
@@ -3285,8 +3647,7 @@ export default function App() {
         stateRef.current.selectedSpellId === 'arcane_sword'
       ) {
         isSwordSlashDragRef.current = true;
-        swordSlashStartXRef.current =
-          stateRef.current.controlScheme === 'alternative' ? 0 : e.clientX;
+        swordSlashStartXRef.current = 0;
         swordSlashFiredDuringDragRef.current = false;
         return;
       }
@@ -3295,58 +3656,49 @@ export default function App() {
       setIsTracingRune(true);
       const canvas = gestureOverlayCanvasRef.current;
       if (canvas) {
-        if (stateRef.current.controlScheme === 'alternative') {
-          // In Alternative Control Scheme:
-          // Camera rotation pauses while RMB is held, and the virtual wand pen starts directly on the yellow dot of the center rune stencil!
-          const gestureInfo = getActiveSpellGestureInfo(
-            stateRef.current.selectedSpellId,
-            hud.aimSurfaceTarget
-          );
-          const first = gestureInfo.templatePoints[0] || { x: 0.5, y: 0.2 };
-          const startPt = {
-            x: first.x * canvas.width,
-            y: first.y * canvas.height,
-          };
-          altVirtualPenRef.current = { ...startPt };
-          gesturePointsRef.current = [startPt];
-          renderHudRuneOverlay(gesturePointsRef.current, true);
-          worldRef.current?.setWandGestureTraceOffset(first.x, first.y);
-        } else {
-          const rect = canvas.getBoundingClientRect();
-          const pt = {
-            x: ((e.clientX - rect.left) / rect.width) * canvas.width,
-            y: ((e.clientY - rect.top) / rect.height) * canvas.height,
-          };
-          gesturePointsRef.current = [pt];
-          renderHudRuneOverlay(gesturePointsRef.current, true);
-        }
+        // Camera rotation pauses while RMB is held, and the virtual wand pen starts directly on the yellow dot of the center rune stencil!
+        const gestureInfo = getActiveSpellGestureInfo(
+          stateRef.current.selectedSpellId,
+          hud.aimSurfaceTarget
+        );
+        const first = gestureInfo.templatePoints[0] || { x: 0.5, y: 0.2 };
+        const startPt = {
+          x: first.x * canvas.width,
+          y: first.y * canvas.height,
+        };
+        altVirtualPenRef.current = { ...startPt };
+        gesturePointsRef.current = [startPt];
+        renderHudRuneOverlay(gesturePointsRef.current, true);
+        worldRef.current?.setWandGestureTraceOffset(first.x, first.y);
       }
     } else if (e.button === 0) {
       if (showControlsHelp) setShowControlsHelp(false);
       lastPointerPosRef.current = { x: e.clientX, y: e.clientY };
       hasFreeLookInitRef.current = true;
+      tryEngageAlternativePointerLock();
 
-      if (stateRef.current.controlScheme === 'alternative') {
-        tryEngageAlternativePointerLock();
-
-        // In Alternative Control Scheme, LMB click immediately casts the selected spell at 20% power (or swings the Arcane Sword)!
-        if (
-          worldRef.current?.hasActiveArcaneSword() &&
-          stateRef.current.selectedSpellId === 'arcane_sword'
-        ) {
-          worldRef.current.swingArcaneSword(1);
-          return;
-        }
-        triggerSpellCast({
-          spellId: stateRef.current.selectedSpellId,
-          castMode: 'quick',
-          gestureAccuracy: 0,
-          voiceMatched: false,
-        });
+      // In Alt-Aim mode, if LMB is configured as look-only (cast on Space), do not quick-cast on LMB click.
+      if (
+        stateRef.current.controlScheme === 'alt_aim' &&
+        !stateRef.current.altAimOpts.lmbQuickCast
+      ) {
         return;
       }
 
-      isLookingDragRef.current = true;
+      // LMB click immediately casts the selected spell at 20% power (or swings the Arcane Sword)!
+      if (
+        worldRef.current?.hasActiveArcaneSword() &&
+        stateRef.current.selectedSpellId === 'arcane_sword'
+      ) {
+        worldRef.current.swingArcaneSword(1);
+        return;
+      }
+      triggerSpellCast({
+        spellId: stateRef.current.selectedSpellId,
+        castMode: 'quick',
+        gestureAccuracy: 0,
+        voiceMatched: false,
+      });
     }
   };
 
@@ -3371,13 +3723,12 @@ export default function App() {
       return;
     }
 
-    // Safety guard: if RMB was released outside the window/iframe (so `e.buttons` no longer has bit 2 set and Shift is not held),
+    // Safety guard: if RMB was released outside the window/iframe (so `e.buttons` no longer has bit 2 set),
     // immediately clear any stuck drawing or sword-slash drag state so the mouse NEVER gets stuck!
     if (
       (isDrawingGestureRef.current || isSwordSlashDragRef.current) &&
       typeof e.buttons === 'number' &&
-      (e.buttons & 2) === 0 &&
-      !e.shiftKey
+      (e.buttons & 2) === 0
     ) {
       isSwordSlashDragRef.current = false;
       swordSlashFiredDuringDragRef.current = false;
@@ -3405,66 +3756,75 @@ export default function App() {
     lastPointerPosRef.current = { x: e.clientX, y: e.clientY };
     hasFreeLookInitRef.current = true;
 
+    const aimSens =
+      stateRef.current.controlScheme === 'alt_aim'
+        ? stateRef.current.altAimOpts.sensitivity
+        : 1.0;
+
     if (isSwordSlashDragRef.current) {
-      if (stateRef.current.controlScheme === 'alternative') {
-        swordSlashStartXRef.current += rawDx;
-        if (Math.abs(swordSlashStartXRef.current) >= 14) {
-          const dir: 1 | -1 = swordSlashStartXRef.current >= 0 ? 1 : -1;
-          swordSlashStartXRef.current = 0;
-          swordSlashFiredDuringDragRef.current = true;
-          worldRef.current?.swingArcaneSword(dir);
-        }
-      } else {
-        const dx = e.clientX - swordSlashStartXRef.current;
-        if (Math.abs(dx) >= 14) {
-          const dir: 1 | -1 = dx >= 0 ? 1 : -1;
-          swordSlashStartXRef.current = e.clientX;
-          swordSlashFiredDuringDragRef.current = true;
-          worldRef.current?.swingArcaneSword(dir);
-        }
+      swordSlashStartXRef.current += rawDx;
+      if (Math.abs(swordSlashStartXRef.current) >= 14) {
+        const dir: 1 | -1 = swordSlashStartXRef.current >= 0 ? 1 : -1;
+        swordSlashStartXRef.current = 0;
+        swordSlashFiredDuringDragRef.current = true;
+        worldRef.current?.swingArcaneSword(dir);
       }
       return;
     }
 
     if (isDrawingGestureRef.current) {
+      const opts = stateRef.current.altAimOpts;
+      const isAltAimModifierActive =
+        stateRef.current.controlScheme === 'alt_aim' &&
+        (altAimHeldRef.current || (opts.modifierKey === 'alt' ? e.altKey : e.shiftKey));
+
+      if (isAltAimModifierActive) {
+        // Alt-Aim: while aim modifier is held during RMB drawing, PAUSE rune drawing (freeze pen & points)
+        // and route mouse movement to camera yaw & pitch so the player can re-aim mid-cast!
+        const lookDx = Math.max(-90, Math.min(90, rawDx));
+        const lookDy = Math.max(-90, Math.min(90, rawDy));
+        if (lookDx !== 0 || lookDy !== 0) {
+          worldRef.current?.rotateCamera(
+            lookDx * 0.0042 * aimSens,
+            lookDy * 0.0034 * aimSens
+          );
+        }
+        return;
+      }
+
       const canvas = gestureOverlayCanvasRef.current;
       if (canvas) {
-        let x: number;
-        let y: number;
-        if (stateRef.current.controlScheme === 'alternative') {
-          const clampedDx = Math.max(-220, Math.min(220, rawDx));
-          const clampedDy = Math.max(-220, Math.min(220, rawDy));
-          // Move the virtual wand pen directly from the yellow starting dot along the center rune stencil while camera aim stays locked!
-          altVirtualPenRef.current.x = Math.max(
-            -16,
-            Math.min(canvas.width + 16, altVirtualPenRef.current.x + clampedDx)
-          );
-          altVirtualPenRef.current.y = Math.max(
-            -16,
-            Math.min(canvas.height + 16, altVirtualPenRef.current.y + clampedDy)
-          );
-          x = altVirtualPenRef.current.x;
-          y = altVirtualPenRef.current.y;
-        } else {
-          const rect = canvas.getBoundingClientRect();
-          x = ((e.clientX - rect.left) / rect.width) * canvas.width;
-          y = ((e.clientY - rect.top) / rect.height) * canvas.height;
-        }
+        const clampedDx = Math.max(-220, Math.min(220, rawDx));
+        const clampedDy = Math.max(-220, Math.min(220, rawDy));
+        // Move the virtual wand pen from its saved position along the center rune stencil while camera stays locked!
+        altVirtualPenRef.current.x = Math.max(
+          -16,
+          Math.min(canvas.width + 16, altVirtualPenRef.current.x + clampedDx)
+        );
+        altVirtualPenRef.current.y = Math.max(
+          -16,
+          Math.min(canvas.height + 16, altVirtualPenRef.current.y + clampedDy)
+        );
+        const x = altVirtualPenRef.current.x;
+        const y = altVirtualPenRef.current.y;
         gesturePointsRef.current.push({ x, y });
         renderHudRuneOverlay(gesturePointsRef.current, true);
         worldRef.current?.setWandGestureTraceOffset(x / canvas.width, y / canvas.height);
       }
-    } else if (stateRef.current.controlScheme === 'alternative') {
+    } else if (isDesktopMouseLook(stateRef.current.controlScheme)) {
       if (!isPointerLocked && (buildMenuOpen || accountModalOpen)) {
         altEdgeTurnRef.current.yawRate = 0;
         altEdgeTurnRef.current.pitchRate = 0;
         return;
       }
-      // In Alternative Control Scheme, moving the mouse rotates the camera smoothly without needing to hold LMB!
+      // Desktop mouse-look: moving the mouse rotates the camera smoothly without needing to hold LMB!
       const lookDx = Math.max(-90, Math.min(90, rawDx));
       const lookDy = Math.max(-90, Math.min(90, rawDy));
       if (lookDx !== 0 || lookDy !== 0) {
-        worldRef.current?.rotateCamera(lookDx * 0.0042, lookDy * 0.0034);
+        worldRef.current?.rotateCamera(
+          lookDx * 0.0042 * aimSens,
+          lookDy * 0.0034 * aimSens
+        );
       }
       // When Pointer Lock is not yet active, also update edge-turn rates near the viewport edges so the camera never hits a dead stop!
       if (!isPointerLocked && typeof window !== 'undefined') {
@@ -3489,8 +3849,6 @@ export default function App() {
         altEdgeTurnRef.current.yawRate = 0;
         altEdgeTurnRef.current.pitchRate = 0;
       }
-    } else if (isLookingDragRef.current) {
-      worldRef.current?.rotateCamera(rawDx * 0.0045, rawDy * 0.0038);
     }
   };
 
@@ -3508,23 +3866,12 @@ export default function App() {
       return;
     }
 
-    if (e.button === 0 && isLookingDragRef.current) {
-      isLookingDragRef.current = false;
-      return;
-    }
-
     isLookingDragRef.current = false;
 
     if (isSwordSlashDragRef.current) {
       isSwordSlashDragRef.current = false;
       if (!swordSlashFiredDuringDragRef.current) {
-        const dir: 1 | -1 =
-          stateRef.current.controlScheme === 'alternative'
-            ? -1
-            : e.clientX - swordSlashStartXRef.current < -4
-            ? -1
-            : 1;
-        worldRef.current?.swingArcaneSword(dir);
+        worldRef.current?.swingArcaneSword(-1);
       }
       swordSlashFiredDuringDragRef.current = false;
       return;
@@ -3544,10 +3891,7 @@ export default function App() {
         strokeLenPx += Math.hypot(pts[i].x - pts[i - 1].x, pts[i].y - pts[i - 1].y);
       }
 
-      const isActualDrawing =
-        stateRef.current.controlScheme === 'alternative'
-          ? pts.length >= 3 && strokeLenPx >= 22
-          : pts.length >= 3;
+      const isActualDrawing = pts.length >= 3 && strokeLenPx >= 22;
 
       if (isActualDrawing) {
         const equip = EQUIPMENT_CATALOG[equippedStaffId];
@@ -3582,8 +3926,8 @@ export default function App() {
           spokenLabel: SPELLS[targetSpellId].shortWord,
         });
         pendingVoiceSpellRef.current = null;
-      } else if (stateRef.current.controlScheme === 'alternative') {
-        // In Alternative Control Scheme, a short RMB click without drawing fires the spell at 20% power!
+      } else {
+        // A short RMB click without drawing fires the spell at 20% power!
         triggerSpellCast({
           spellId: selectedSpellId,
           castMode: 'quick',
@@ -3626,7 +3970,7 @@ export default function App() {
             spellId === 'stupefy')
         ? `«${SPELLS[spellId].shortWord}» Ур. 4: теперь вылетают 2 снаряда!`
         : nextLvl === 4 && spellId === 'arcane_sword'
-        ? `🔥 «Магический Меч» Ур. 4: теперь удары мечом поджигают врагов!`
+        ? `🔥❄️⚡ «Магический Меч» Ур. 4: теперь можно усилить меч голосом [R] — Огонь, Мороз или Молния!`
         : `Заклинание «${SPELLS[spellId].shortWord}» улучшено до Ур. ${nextLvl}!`
     );
   };
@@ -3966,7 +4310,7 @@ export default function App() {
         onPointerDown={handleViewportPointerDown}
         onPointerLeave={handleViewportPointerLeave}
         className={`absolute inset-0 w-full h-full touch-none ${
-          controlScheme === 'alternative' && gameState === 'playing' && !grimoireOpen
+          isDesktopMouseLook(controlScheme) && gameState === 'playing' && !grimoireOpen
             ? 'cursor-none'
             : 'cursor-crosshair'
         }`}
@@ -4384,7 +4728,13 @@ export default function App() {
           </div>
 
           <div className="text-xs text-[#cbd5e1] tracking-wide font-mono-num pt-2">
-            WASD Движение · {controlScheme === 'alternative' ? 'Мышь Осмотр · ЛКМ Быстрый каст' : 'ЛКМ Осмотр'} · ПКМ Рисовать · [R] Микрофон · [M] Радар · [Esc] Настройки
+            WASD Движение · Мышь Осмотр · ПКМ Рисовать
+            {controlScheme === 'alt_aim'
+              ? ` (+${altAimOpts.modifierKey === 'alt' ? 'Alt' : 'Shift'} прицел)`
+              : ''}{' '}
+            · [{formatKeyCodeLabel(keybinds.voice)}] Микрофон · [
+            {formatKeyCodeLabel(keybinds.radar)}] Радар · [Esc /{' '}
+            {formatKeyCodeLabel(keybinds.pause)}] Настройки
           </div>
         </div>
       )}
@@ -4569,9 +4919,25 @@ export default function App() {
                   {hud.activeArcaneSword && (
                     <span
                       data-testid="hud-arcane-sword-badge"
-                      className="px-1.5 py-0.5 rounded border bg-[#271c0c] border-[#fbbf24] text-[10px] leading-none font-mono-num text-[#fde047] whitespace-nowrap"
+                      className={`px-1.5 py-0.5 rounded border text-[10px] leading-none font-mono-num whitespace-nowrap ${
+                        hud.activeArcaneSword.element === 'fire'
+                          ? 'bg-[#2b1409] border-[#f97316] text-[#fde047]'
+                          : hud.activeArcaneSword.element === 'frost'
+                          ? 'bg-[#0b2233] border-[#38bdf8] text-[#e0f2fe]'
+                          : hud.activeArcaneSword.element === 'lightning'
+                          ? 'bg-[#1c1638] border-[#facc15] text-[#fef08a]'
+                          : 'bg-[#271c0c] border-[#fbbf24] text-[#fde047]'
+                      }`}
                     >
-                      ⚔️ {Math.ceil(hud.activeArcaneSword.remainingSec)}с
+                      ⚔️
+                      {hud.activeArcaneSword.element === 'fire'
+                        ? ' 🔥'
+                        : hud.activeArcaneSword.element === 'frost'
+                        ? ' ❄️'
+                        : hud.activeArcaneSword.element === 'lightning'
+                        ? ' ⚡'
+                        : ''}{' '}
+                      {Math.ceil(hud.activeArcaneSword.remainingSec)}с
                     </span>
                   )}
 
@@ -4627,7 +4993,9 @@ export default function App() {
                 <span>🎓 УРОВЕНЬ 0: ПОДГОТОВИТЕЛЬНЫЙ ЗАЛ</span>
                 <span className="text-[#38bdf8]">
                   {hud.stage0Tutorial.completed
-                    ? `${hud.stage0Tutorial.totalSteps}/${hud.stage0Tutorial.totalSteps} · Портал открыт!`
+                    ? hud.stage0Tutorial.voiceCastDone
+                      ? `${hud.stage0Tutorial.totalSteps}/${hud.stage0Tutorial.totalSteps} · Портал открыт!`
+                      : `${hud.stage0Tutorial.totalSteps}/${hud.stage0Tutorial.totalSteps} · Нужен голос [R]!`
                     : `Этап ${hud.stage0Tutorial.phase}/4 · Враг ${Math.min(
                         hud.stage0Tutorial.totalSteps,
                         hud.stage0Tutorial.stepIndex + 1
@@ -4636,6 +5004,20 @@ export default function App() {
               </div>
               <div className="text-xs font-semibold text-[#f5efe6] leading-snug">
                 {hud.stage0Tutorial.activeBanner}
+              </div>
+              <div className="mt-1.5 flex items-center gap-1.5">
+                <span
+                  data-testid="hud-stage0-voice-gate-badge"
+                  className={`inline-flex items-center px-2 py-0.5 rounded border text-[11px] font-bold font-mono-num ${
+                    hud.stage0Tutorial.voiceCastDone
+                      ? 'bg-[#0b2919] border-[#22c55e] text-[#4ade80]'
+                      : 'bg-[#2a1d08] border-[#f59e0b] text-[#fde047]'
+                  }`}
+                >
+                  {hud.stage0Tutorial.voiceCastDone
+                    ? '✓ Голос [R]'
+                    : '○ Скажите 1 заклинание голосом [R]'}
+                </span>
               </div>
 
               {hud.stage0Tutorial.waitingForPrep && (
@@ -4706,14 +5088,16 @@ export default function App() {
                     e.currentTarget.blur();
                     handlePushToTalkTrigger();
                   }}
-                  aria-label="Сказать заклинание в микрофон [R]"
+                  aria-label={`Сказать заклинание в микрофон [${formatKeyCodeLabel(keybinds.voice)}]`}
                   className={`h-8 sm:h-9 px-2 sm:px-2.5 rounded-xl border text-[11px] font-bold transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
                     micListening
                       ? 'bg-[#ef4444] border-[#fca5a5] text-white animate-pulse'
                       : 'bg-[#14111f] hover:bg-[#231e36] border-[#f59e0b] text-[#fde047]'
                   }`}
                 >
-                  {micListening ? '● Слушаю [R]...' : '🎤 Голос [R]'}
+                  {micListening
+                    ? `● Слушаю [${formatKeyCodeLabel(keybinds.voice)}]...`
+                    : `🎤 Голос [${formatKeyCodeLabel(keybinds.voice)}]`}
                 </button>
               )}
 
@@ -4825,7 +5209,11 @@ export default function App() {
                 }}
                 className="h-8 sm:h-9 px-2 sm:px-2.5 rounded-xl border border-[#38bdf8] bg-[#101c29] hover:bg-[#16283b] text-[#bae6fd] text-[11px] font-bold transition-colors cursor-pointer whitespace-nowrap shrink-0 flex items-center gap-1"
               >
-                <span>{controlScheme === 'mobile' ? '🎒 Инвентарь' : '🎒 Инвентарь [I]'}</span>
+                <span>
+                  {controlScheme === 'mobile'
+                    ? '🎒 Инвентарь'
+                    : `🎒 Инвентарь [${formatKeyCodeLabel(keybinds.inventory)}]`}
+                </span>
                 {readyToClaimQuestsCount > 0 && (
                   <span className="px-1 py-0.5 text-[9px] font-bold rounded bg-[#22c55e] text-[#09080d] animate-pulse">
                     +{readyToClaimQuestsCount}
@@ -5183,7 +5571,11 @@ export default function App() {
                 <div className="flex items-center justify-between border-b border-[#2a233d] pb-2 gap-2 flex-wrap">
                   <div className="flex items-center gap-2">
                     <span className="text-sm font-bold text-[#fde047] font-display">
-                      ⌨️ Управление ({controlScheme === 'alternative' ? '⚡ Основное (Лёгкое)' : '🪄 Классическое'})
+                      ⌨️ Управление (
+                      {controlScheme === 'alt_aim'
+                        ? '🎯 Alt-Aim (Основное)'
+                        : '⚡ Лёгкое (Обзор мышью)'}
+                      )
                     </span>
                   </div>
                   <div className="flex items-center gap-1.5 pointer-events-auto">
@@ -5205,35 +5597,41 @@ export default function App() {
                   <div className="flex items-center justify-between py-0.5">
                     <span className="text-[#94a3b8]">Поворот камеры:</span>
                     <strong className="text-[#fde047]">
-                      {controlScheme === 'alternative'
-                        ? 'Просто движение мыши (без [ЛКМ]!)'
-                        : 'Зажать [ЛКМ] / [Q] влево / [T] вправо'}
+                      Просто движение мыши (без [ЛКМ]!)
                     </strong>
                   </div>
                   <div className="flex items-center justify-between py-0.5">
                     <span className="text-[#94a3b8]">Рисовать / Удар мечом:</span>
                     <strong className="text-[#4ade80]">
-                      {controlScheme === 'alternative'
-                        ? 'Зажать [ПКМ] (камера фиксируется, перо сразу на ●!)'
-                        : 'Зажать [ПКМ] (с мечом: ←/→ удар)'}
+                      {controlScheme === 'alt_aim'
+                        ? `Зажать [ПКМ] (перо на ●); + [${
+                            altAimOpts.modifierKey === 'alt' ? 'Alt' : 'Shift'
+                          }] пауза и прицел!`
+                        : 'Зажать [ПКМ] (камера фиксируется, перо сразу на ●!)'}
                     </strong>
                   </div>
                   <div className="flex items-center justify-between py-0.5">
                     <span className="text-[#94a3b8]">Сказать голосом:</span>
-                    <strong className="text-[#38bdf8]">Зажать [R] (работает с Мечом!)</strong>
+                    <strong className="text-[#38bdf8]">
+                      Зажать [{formatKeyCodeLabel(keybinds.voice)}] (работает с Мечом!)
+                    </strong>
                   </div>
                   <div className="flex items-center justify-between py-0.5">
                     <span className="text-[#94a3b8]">Выбор заклинаний:</span>
                     <strong className="text-[#fde047]">
-                      Колесо мыши / [1–6], [Tab] Лечение, [Caps] Меч, [Ё], [F], [G]
+                      Колесо мыши / [1–6], [{formatKeyCodeLabel(keybinds.vera_verto)}] Лечение, [
+                      {formatKeyCodeLabel(keybinds.arcane_sword)}] Меч, [
+                      {formatKeyCodeLabel(keybinds.teleport)}], [
+                      {formatKeyCodeLabel(keybinds.campfire_teleport)}], [
+                      {formatKeyCodeLabel(keybinds.cooldown_reset)}]
                     </strong>
                   </div>
                   <div className="flex items-center justify-between py-0.5">
                     <span className="text-[#94a3b8]">Каст по нажатию:</span>
                     <strong className="text-[#fde047]">
-                      {controlScheme === 'alternative'
-                        ? 'Клик [ЛКМ] / [Пробел] / Клик [ПКМ] (20% силы!)'
-                        : '[Пробел] (20% силы!)'}
+                      {controlScheme === 'alt_aim' && !altAimOpts.lmbQuickCast
+                        ? `[${formatKeyCodeLabel(keybinds.quickCast)}] / Клик [ПКМ] (20% силы!)`
+                        : `Клик [ЛКМ] / [${formatKeyCodeLabel(keybinds.quickCast)}] / Клик [ПКМ] (20% силы!)`}
                     </strong>
                   </div>
                   <div className="flex items-center justify-between py-0.5">
@@ -5242,23 +5640,39 @@ export default function App() {
                   </div>
                   <div className="flex items-center justify-between py-0.5">
                     <span className="text-[#94a3b8]">Сложить костёр (макс. 1):</span>
-                    <strong className="text-[#fb923c]">[C] (зажечь Огнём [1])</strong>
+                    <strong className="text-[#fb923c]">
+                      [{formatKeyCodeLabel(keybinds.campfire)}] (зажечь Огнём [
+                      {formatKeyCodeLabel(keybinds.incendio)}])
+                    </strong>
                   </div>
                   <div className="flex items-center justify-between py-0.5">
                     <span className="text-[#94a3b8]">Стена / Сломать по прицелу:</span>
-                    <strong className="text-[#fde047]">[B] (-2🪵) / [N] (+1🪵)</strong>
+                    <strong className="text-[#fde047]">
+                      [{formatKeyCodeLabel(keybinds.wall)}] (-2🪵) / [
+                      {formatKeyCodeLabel(keybinds.dismantleWall)}] (+1🪵)
+                    </strong>
                   </div>
                   <div className="flex items-center justify-between py-0.5">
                     <span className="text-[#94a3b8]">Артефакты / Заклинания / Квесты:</span>
-                    <strong className="text-[#38bdf8]">[I] / [U] / [Y]</strong>
+                    <strong className="text-[#38bdf8]">
+                      [{formatKeyCodeLabel(keybinds.inventory)}] / [
+                      {formatKeyCodeLabel(keybinds.spellsTab)}] / [
+                      {formatKeyCodeLabel(keybinds.questsTab)}]
+                    </strong>
                   </div>
                   <div className="flex items-center justify-between py-0.5">
                     <span className="text-[#94a3b8]">Пауза и Настройки (Звук / Управление):</span>
-                    <strong className="text-[#fde047]">[Esc]</strong>
+                    <strong className="text-[#fde047]">
+                      [Esc] / [{formatKeyCodeLabel(keybinds.pause)}]
+                    </strong>
                   </div>
                   <div className="flex items-center justify-between py-0.5">
                     <span className="text-[#94a3b8]">Зелье ОЗ / Зелье МП / Еда:</span>
-                    <strong className="text-[#4ade80]">[Z] / [X] / [V]</strong>
+                    <strong className="text-[#4ade80]">
+                      [{formatKeyCodeLabel(keybinds.healPotion)}] / [
+                      {formatKeyCodeLabel(keybinds.manaPotion)}] / [
+                      {formatKeyCodeLabel(keybinds.eatFood)}]
+                    </strong>
                   </div>
                   <div className="flex items-center justify-between py-0.5">
                     <span className="text-[#94a3b8]">Скрыть интерфейс по шагам:</span>
@@ -5266,7 +5680,9 @@ export default function App() {
                   </div>
                   <div className="flex items-center justify-between py-0.5">
                     <span className="text-[#94a3b8]">Мини-радар (вкл / выкл для FPS):</span>
-                    <strong className="text-[#38bdf8]">[M]</strong>
+                    <strong className="text-[#38bdf8]">
+                      [{formatKeyCodeLabel(keybinds.radar)}]
+                    </strong>
                   </div>
                 </div>
 
@@ -5523,6 +5939,7 @@ export default function App() {
                 compactMobile={controlScheme === 'mobile' || isNarrowViewport}
                 spellOrder={SPELL_ORDER}
                 isMobileTouch={controlScheme === 'mobile'}
+                keybinds={keybinds}
               />
             )}
           </div>
@@ -5630,7 +6047,11 @@ export default function App() {
           className="fixed inset-0 z-40 flex items-center justify-center p-4 pointer-events-auto"
           style={{ backgroundColor: 'rgba(9, 8, 13, 0.84)' }}
         >
-          <div className="w-full max-w-sm bg-[#14111f] border border-[#3b3154] rounded-xl p-5 space-y-2.5 text-center shadow-2xl">
+          <div
+            className={`w-full ${
+              pauseSubmenu === 'controls' ? 'max-w-md' : 'max-w-sm'
+            } max-h-[88dvh] overflow-y-auto bg-[#14111f] border border-[#3b3154] rounded-xl p-5 space-y-2.5 text-center shadow-2xl`}
+          >
             <h2 className="font-display text-xl font-bold text-[#fde047] pb-1">
               {pauseSubmenu === 'main'
                 ? 'Настройки и Пауза'
@@ -5845,44 +6266,238 @@ export default function App() {
                 {pauseSubmenu === 'controls' && (
                   <div
                     data-testid="pause-control-scheme-settings"
-                    className="p-3 rounded-xl bg-[#1b1729] border border-[#2a233d] grid grid-cols-1 gap-2"
+                    className="space-y-2.5 text-left"
                   >
-                    <button
-                      type="button"
-                      data-testid="control-scheme-alternative-btn"
-                      onClick={() => handleSelectControlScheme('alternative')}
-                      className={`py-2.5 px-3 rounded-lg border text-xs font-bold transition-colors cursor-pointer ${
-                        controlScheme === 'alternative'
-                          ? 'bg-[#132a1f] border-[#22c55e] text-[#bbf7d0]'
-                          : 'bg-[#12101b] border-[#2a233d] text-[#94a3b8] hover:text-white'
-                      }`}
-                    >
-                      ⚡ ПК · Основное
-                    </button>
-                    <button
-                      type="button"
-                      data-testid="control-scheme-classic-btn"
-                      onClick={() => handleSelectControlScheme('classic')}
-                      className={`py-2.5 px-3 rounded-lg border text-xs font-bold transition-colors cursor-pointer ${
-                        controlScheme === 'classic'
-                          ? 'bg-[#2a1f10] border-[#f59e0b] text-[#fde047]'
-                          : 'bg-[#12101b] border-[#2a233d] text-[#94a3b8] hover:text-white'
-                      }`}
-                    >
-                      🪄 ПК · Классическое
-                    </button>
-                    <button
-                      type="button"
-                      data-testid="control-scheme-mobile-btn"
-                      onClick={() => handleSelectControlScheme('mobile')}
-                      className={`py-2.5 px-3 rounded-lg border text-xs font-bold transition-colors cursor-pointer ${
-                        controlScheme === 'mobile'
-                          ? 'bg-[#132638] border-[#38bdf8] text-[#bae6fd]'
-                          : 'bg-[#12101b] border-[#2a233d] text-[#94a3b8] hover:text-white'
-                      }`}
-                    >
-                      📱 Телефон / Сенсор
-                    </button>
+                    {/* Control Scheme Buttons (Alt-Aim, Light/Alternative, Mobile — Classic removed) */}
+                    <div className="p-2.5 rounded-xl bg-[#1b1729] border border-[#2a233d] grid grid-cols-1 gap-1.5">
+                      <button
+                        type="button"
+                        data-testid="control-scheme-alt-aim-btn"
+                        onClick={() => handleSelectControlScheme('alt_aim')}
+                        className={`py-2 px-3 rounded-lg border text-xs font-bold transition-colors cursor-pointer text-left flex items-center justify-between ${
+                          controlScheme === 'alt_aim'
+                            ? 'bg-[#132a1f] border-[#22c55e] text-[#bbf7d0]'
+                            : 'bg-[#12101b] border-[#2a233d] text-[#94a3b8] hover:text-white'
+                        }`}
+                      >
+                        <span>🎯 ПК · Alt-Aim (Основное)</span>
+                        {controlScheme === 'alt_aim' && (
+                          <span className="text-[10px] text-[#4ade80]">АКТИВНО</span>
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="control-scheme-alternative-btn"
+                        onClick={() => handleSelectControlScheme('alternative')}
+                        className={`py-2 px-3 rounded-lg border text-xs font-bold transition-colors cursor-pointer text-left flex items-center justify-between ${
+                          controlScheme === 'alternative'
+                            ? 'bg-[#2a1f10] border-[#f59e0b] text-[#fde047]'
+                            : 'bg-[#12101b] border-[#2a233d] text-[#94a3b8] hover:text-white'
+                        }`}
+                      >
+                        <span>⚡ ПК · Лёгкое</span>
+                        {controlScheme === 'alternative' && (
+                          <span className="text-[10px] text-[#fde047]">АКТИВНО</span>
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="control-scheme-mobile-btn"
+                        onClick={() => handleSelectControlScheme('mobile')}
+                        className={`py-2 px-3 rounded-lg border text-xs font-bold transition-colors cursor-pointer text-left flex items-center justify-between ${
+                          controlScheme === 'mobile'
+                            ? 'bg-[#132638] border-[#38bdf8] text-[#bae6fd]'
+                            : 'bg-[#12101b] border-[#2a233d] text-[#94a3b8] hover:text-white'
+                        }`}
+                      >
+                        <span>📱 Телефон / Сенсор</span>
+                        {controlScheme === 'mobile' && (
+                          <span className="text-[10px] text-[#38bdf8]">АКТИВНО</span>
+                        )}
+                      </button>
+                    </div>
+
+                    {/* Compact Test Options for Alt-Aim */}
+                    {controlScheme === 'alt_aim' && (
+                      <div
+                        data-testid="alt-aim-options-panel"
+                        className="p-2.5 rounded-xl bg-[#161c22] border border-[#22c55e]/40 space-y-2 text-[11px]"
+                      >
+                        <div className="font-bold text-[#4ade80] flex items-center justify-between">
+                          <span>🎯 Настройки Alt-Aim</span>
+                          <span className="text-[10px] text-[#94a3b8] font-normal">
+                            ПКМ + клавиша = прицел
+                          </span>
+                        </div>
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[#cbd5e1] shrink-0">Клавиша:</span>
+                          <div className="grid grid-cols-2 gap-1 flex-1">
+                            <button
+                              type="button"
+                              data-testid="alt-aim-mod-alt"
+                              onClick={() => updateAltAimOpts({ modifierKey: 'alt' })}
+                              className={`py-1 px-2 rounded border font-bold cursor-pointer ${
+                                altAimOpts.modifierKey === 'alt'
+                                  ? 'bg-[#132a1f] border-[#22c55e] text-[#bbf7d0]'
+                                  : 'bg-[#12101b] border-[#2a233d] text-[#94a3b8]'
+                              }`}
+                            >
+                              Alt (Option)
+                            </button>
+                            <button
+                              type="button"
+                              data-testid="alt-aim-mod-shift"
+                              onClick={() => updateAltAimOpts({ modifierKey: 'shift' })}
+                              className={`py-1 px-2 rounded border font-bold cursor-pointer ${
+                                altAimOpts.modifierKey === 'shift'
+                                  ? 'bg-[#132a1f] border-[#22c55e] text-[#bbf7d0]'
+                                  : 'bg-[#12101b] border-[#2a233d] text-[#94a3b8]'
+                              }`}
+                            >
+                              Shift
+                            </button>
+                          </div>
+                        </div>
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[#cbd5e1] shrink-0">ЛКМ:</span>
+                          <div className="grid grid-cols-1 gap-1 flex-1">
+                            <button
+                              type="button"
+                              data-testid="alt-aim-lmb-cast"
+                              onClick={() => updateAltAimOpts({ lmbQuickCast: true })}
+                              className={`py-1 px-2 rounded border font-bold text-left cursor-pointer ${
+                                altAimOpts.lmbQuickCast
+                                  ? 'bg-[#132a1f] border-[#22c55e] text-[#bbf7d0]'
+                                  : 'bg-[#12101b] border-[#2a233d] text-[#94a3b8]'
+                              }`}
+                            >
+                              ЛКМ = Каст 20%
+                            </button>
+                            <button
+                              type="button"
+                              data-testid="alt-aim-lmb-look"
+                              onClick={() => updateAltAimOpts({ lmbQuickCast: false })}
+                              className={`py-1 px-2 rounded border font-bold text-left cursor-pointer ${
+                                !altAimOpts.lmbQuickCast
+                                  ? 'bg-[#132a1f] border-[#22c55e] text-[#bbf7d0]'
+                                  : 'bg-[#12101b] border-[#2a233d] text-[#94a3b8]'
+                              }`}
+                            >
+                              ЛКМ = Только обзор (каст на Пробел)
+                            </button>
+                          </div>
+                        </div>
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[#cbd5e1] shrink-0">Чувств.:</span>
+                          <div className="grid grid-cols-3 gap-1 flex-1">
+                            {([0.7, 1.0, 1.4] as const).map((s) => (
+                              <button
+                                key={s}
+                                type="button"
+                                data-testid={`alt-aim-sens-${s}`}
+                                onClick={() => updateAltAimOpts({ sensitivity: s })}
+                                className={`py-1 px-1.5 rounded border font-mono-num font-bold cursor-pointer ${
+                                  altAimOpts.sensitivity === s
+                                    ? 'bg-[#132a1f] border-[#22c55e] text-[#bbf7d0]'
+                                    : 'bg-[#12101b] border-[#2a233d] text-[#94a3b8]'
+                                }`}
+                              >
+                                {s.toFixed(1)}x
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Custom Physical Keybinds Panel (Layout-Independent e.code) */}
+                    {controlScheme !== 'mobile' && (
+                      <div
+                        data-testid="keybinds-settings-panel"
+                        className="p-2.5 rounded-xl bg-[#1b1729] border border-[#2a233d] space-y-2"
+                      >
+                        <div className="flex items-center justify-between gap-1.5 flex-wrap">
+                          <span className="text-[11px] font-bold text-[#fde047]">
+                            ⌨️ Клавиши (RU/EN)
+                          </span>
+                          <div className="flex items-center gap-1">
+                            <button
+                              type="button"
+                              data-testid="keybind-preset-win-btn"
+                              onClick={() => applyKeybindPreset('win')}
+                              className={`px-2 py-0.5 rounded border text-[10px] font-bold cursor-pointer ${
+                                keybindPreset === 'win'
+                                  ? 'bg-[#1e293b] border-[#38bdf8] text-[#bae6fd]'
+                                  : 'bg-[#12101b] border-[#2a233d] text-[#94a3b8] hover:text-white'
+                              }`}
+                            >
+                              Windows
+                            </button>
+                            <button
+                              type="button"
+                              data-testid="keybind-preset-mac-btn"
+                              onClick={() => applyKeybindPreset('mac')}
+                              className={`px-2 py-0.5 rounded border text-[10px] font-bold cursor-pointer ${
+                                keybindPreset === 'mac'
+                                  ? 'bg-[#1e293b] border-[#38bdf8] text-[#bae6fd]'
+                                  : 'bg-[#12101b] border-[#2a233d] text-[#94a3b8] hover:text-white'
+                              }`}
+                            >
+                              macOS
+                            </button>
+                            <button
+                              type="button"
+                              data-testid="keybind-reset-btn"
+                              onClick={() => applyKeybindPreset(isMacPlatform ? 'mac' : 'win')}
+                              className="px-2 py-0.5 rounded border border-[#f59e0b]/60 bg-[#2a1f10] hover:bg-[#3b2b16] text-[10px] font-bold text-[#fde047] cursor-pointer"
+                            >
+                              Сбросить
+                            </button>
+                          </div>
+                        </div>
+
+                        {(keybindPreset === 'mac' || isMacPlatform) && (
+                          <div
+                            data-testid="macos-pause-tip"
+                            className="text-[10px] text-[#bae6fd] bg-[#0f1c2b] border border-[#38bdf8]/40 rounded-lg px-2 py-1"
+                          >
+                            На macOS используйте [{formatKeyCodeLabel(keybinds.pause)}] для паузы без выхода из полного экрана
+                          </div>
+                        )}
+
+                        <div className="max-h-44 overflow-y-auto pr-1 space-y-1">
+                          {KEYBIND_ACTION_META.map((item) => {
+                            const isListening = listeningKeybindAction === item.id;
+                            return (
+                              <div
+                                key={item.id}
+                                className="flex items-center justify-between gap-2 px-2 py-1 rounded-lg bg-[#12101b] border border-[#2a233d]/80 text-[11px]"
+                              >
+                                <span className="text-[#e2d9f3] truncate">{item.label}</span>
+                                <button
+                                  type="button"
+                                  data-testid={`keybind-btn-${item.id}`}
+                                  onClick={() =>
+                                    setListeningKeybindAction((prev) =>
+                                      prev === item.id ? null : item.id
+                                    )
+                                  }
+                                  className={`px-2 py-0.5 rounded border font-mono-num text-[10px] font-bold shrink-0 cursor-pointer transition-colors ${
+                                    isListening
+                                      ? 'bg-[#f59e0b] border-[#fde047] text-[#09080d] animate-pulse'
+                                      : 'bg-[#231e36] hover:bg-[#312a4a] border-[#3b3154] text-[#fde047]'
+                                  }`}
+                                >
+                                  {isListening
+                                    ? 'Нажмите клавишу...'
+                                    : formatKeyCodeLabel(keybinds[item.id])}
+                                </button>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
                   </div>
                 )}
 
@@ -6269,6 +6884,24 @@ export default function App() {
                 })}
               </div>
             </div>
+          </div>
+        </div>
+      )}
+      {/* 2-Second Escape Hold Progress Bar in Fullscreen */}
+      {escHoldProgress > 0 && (
+        <div
+          data-testid="esc-fullscreen-hold-bar"
+          className="fixed top-4 left-1/2 -translate-x-1/2 z-50 pointer-events-none w-[340px] max-w-[92vw] px-3.5 py-2.5 rounded-xl border border-[#f59e0b] bg-[#120f1d]/95 shadow-2xl space-y-1.5 text-center"
+        >
+          <div className="text-xs font-bold text-[#fde047] font-mono-num">
+            Удерживайте [Esc] 2с для выхода из полного экрана
+          </div>
+          <div className="w-full h-2 rounded-full bg-[#241e38] overflow-hidden border border-[#3b3154]">
+            <div
+              data-testid="esc-fullscreen-hold-fill"
+              className="h-full bg-gradient-to-r from-[#f59e0b] to-[#fde047] transition-[width] duration-75"
+              style={{ width: `${Math.min(100, Math.round(escHoldProgress * 100))}%` }}
+            />
           </div>
         </div>
       )}
