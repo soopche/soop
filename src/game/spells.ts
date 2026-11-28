@@ -261,6 +261,8 @@ export const ESC_FULLSCREEN_EXIT_MS = 2000;
 
 export const DASH_DISTANCE_M = 4.0;
 export const DASH_COOLDOWN_SEC = 5.0;
+export const KIDS_DASH_COOLDOWN_SEC = 3.5;
+export const KIDS_MANA_REGEN_MULTIPLIER = 1.5;
 export const DASH_DURATION_SEC = 0.16;
 export const DASH_IFRAME_SEC = 0.2;
 
@@ -3086,24 +3088,41 @@ export function calculateCampfireTeleportCastDuration(
  *   (and further reduced by drawing quality in calculateSpellCastStats!)
  * - Standard spells: 5.0s at Level 1, scaling down by 0.25s per level to 4.0s at Level 5 and 3.75s at Level 6!
  */
-export function getSpellCooldownForLevel(spellId: SpellId, spellLevel = 1): number {
+export function getSpellCooldownForLevel(
+  spellId: SpellId,
+  spellLevel = 1,
+  difficultyTier: DifficultyTier = 1
+): number {
   const clamped = Math.max(1, Math.min(MAX_SPELL_LEVEL, spellLevel));
+  let baseCd: number;
   if (spellId === 'cooldown_reset') {
-    return COOLDOWN_RESET_COOLDOWNS_BY_LEVEL[clamped - 1] ?? 50.0;
+    baseCd = COOLDOWN_RESET_COOLDOWNS_BY_LEVEL[clamped - 1] ?? 50.0;
+  } else if (spellId === 'campfire_teleport') {
+    baseCd = clamped >= 6 ? 90.0 : CAMPFIRE_TELEPORT_COOLDOWN_SEC;
+  } else if (spellId === 'arcane_sword') {
+    baseCd = ARCANE_SWORD_COOLDOWN_SEC;
+  } else if (spellId === 'vera_verto' || spellId === 'engorgio') {
+    baseCd = clamped >= 6 ? 26.0 : SPECIAL_COOLDOWN_SEC;
+  } else if (spellId === 'teleport') {
+    baseCd = Number((TELEPORT_BASE_COOLDOWN_SEC - (clamped - 1) * 0.75).toFixed(2));
+  } else {
+    baseCd = Number((SPELL_COOLDOWN_SEC - (clamped - 1) * 0.25).toFixed(2));
   }
-  if (spellId === 'campfire_teleport') {
-    return clamped >= 6 ? 90.0 : CAMPFIRE_TELEPORT_COOLDOWN_SEC;
+
+  if (difficultyTier === 0) {
+    const isLongCdSpell =
+      spellId === 'vera_verto' ||
+      spellId === 'engorgio' ||
+      spellId === 'arcane_sword' ||
+      spellId === 'campfire_teleport' ||
+      spellId === 'cooldown_reset';
+    if (isLongCdSpell) {
+      return Number(Math.max(5.0, baseCd - 15.0).toFixed(2));
+    }
+    return Number(Math.max(1.5, baseCd - 1.0).toFixed(2));
   }
-  if (spellId === 'arcane_sword') {
-    return ARCANE_SWORD_COOLDOWN_SEC;
-  }
-  if (spellId === 'vera_verto' || spellId === 'engorgio') {
-    return clamped >= 6 ? 26.0 : SPECIAL_COOLDOWN_SEC;
-  }
-  if (spellId === 'teleport') {
-    return Number((TELEPORT_BASE_COOLDOWN_SEC - (clamped - 1) * 0.75).toFixed(2));
-  }
-  return Number((SPELL_COOLDOWN_SEC - (clamped - 1) * 0.25).toFixed(2));
+
+  return baseCd;
 }
 
 export interface CooldownResetStats {
@@ -3430,6 +3449,7 @@ export function calculateSpellCastStats(params: {
   infusedReagent?: ReagentId | null;
   gestureMasteryLevel?: number;
   equippedArtifacts?: Partial<Record<ArtifactSlot, ArtifactId>>;
+  difficultyTier?: DifficultyTier;
 }): {
   finalDamage: number;
   rawBaseDamage: number;
@@ -3501,6 +3521,8 @@ export function calculateSpellCastStats(params: {
     healAmount = 15;
   }
 
+  const activeDifficultyTier: DifficultyTier = params.difficultyTier ?? 1;
+
   if (params.spellId === 'arcane_sword') {
     const swordStats = calculateArcaneSwordStats({
       modeUsed,
@@ -3509,12 +3531,16 @@ export function calculateSpellCastStats(params: {
       staffId: params.staffId,
       equippedArtifacts: params.equippedArtifacts,
     });
+    const swordCdSec =
+      activeDifficultyTier === 0
+        ? Number(Math.max(5.0, swordStats.cooldownSec - 15.0).toFixed(2))
+        : swordStats.cooldownSec;
     return {
       finalDamage: swordStats.slashDamage,
       rawBaseDamage: swordStats.rawSlashDamage,
       healAmount: 0,
       manaCost: spell.manaCost,
-      cooldownSec: swordStats.cooldownSec,
+      cooldownSec: swordCdSec,
       projectileCount: 1,
       castQualityPercent,
       animalScaleMultiplier: 1,
@@ -3530,8 +3556,13 @@ export function calculateSpellCastStats(params: {
 
   if (params.spellId === 'cooldown_reset') {
     const cdResetStats = calculateCooldownResetStats(modeUsed, clampedAcc, spellUpgradeLevel);
+    const baseResetCd =
+      activeDifficultyTier === 0
+        ? Math.max(5.0, cdResetStats.cooldownSec - 15.0)
+        : cdResetStats.cooldownSec;
+    const minResetCd = activeDifficultyTier === 0 ? 5.0 : 10.0;
     const cdSec = Number(
-      Math.max(10.0, cdResetStats.cooldownSec - artBonuses.cooldownReductionSec).toFixed(2)
+      Math.max(minResetCd, baseResetCd - artBonuses.cooldownReductionSec).toFixed(2)
     );
     return {
       finalDamage: 0,
@@ -3563,7 +3594,11 @@ export function calculateSpellCastStats(params: {
 
   const isSpecial = params.spellId === 'vera_verto' || params.spellId === 'engorgio';
   const manaCost = isSpecial ? SPECIAL_MANA_COST : spell.manaCost;
-  let cooldownSec = getSpellCooldownForLevel(params.spellId, spellUpgradeLevel);
+  let cooldownSec = getSpellCooldownForLevel(
+    params.spellId,
+    spellUpgradeLevel,
+    activeDifficultyTier
+  );
   if (params.spellId === 'teleport') {
     if (modeUsed === 'voice_and_drawn' || modeUsed === 'drawn') {
       const cdFactor = 1.0 - drawnRatio * 0.36;
@@ -7720,11 +7755,11 @@ export function isStageBossDefeated(
 // DIABLO-STYLE DIFFICULTY SYSTEM (Difficulty 1 = Обычная, Difficulty 2 = Кошмар)
 // Extensible for future Difficulty 3 (Ад) & Difficulty 4 (Инферно)
 // ============================================================================
-export type DifficultyTier = 1 | 2;
+export type DifficultyTier = 0 | 1 | 2;
 
 export interface DifficultyTierDef {
   tier: DifficultyTier;
-  id: 'normal' | 'nightmare';
+  id: 'kids' | 'normal' | 'nightmare';
   name: string;
   shortName: string;
   subtitle: string;
@@ -7733,6 +7768,16 @@ export interface DifficultyTierDef {
 }
 
 export const DIFFICULTY_CATALOG: Record<DifficultyTier, DifficultyTierDef> = {
+  0: {
+    tier: 0,
+    id: 'kids',
+    name: 'Детский режим',
+    shortName: 'Детский',
+    subtitle: 'Меньше и слабее враги, без элиты, быстрая мана и откаты, обычный опыт',
+    badgeColor: '#22c55e',
+    description:
+      'Дружелюбный режим для юных магов: на треть меньше обычных врагов, без элитных мобов, ослабленный урон и ОЗ врагов, быстрее откаты заклинаний и рывка, ×1.5 реген маны, больше деревьев, трав и живности, без замедления после смерти и обычный опыт. Сложность «Кошмар II» открывается только на Обычной сложности.',
+  },
   1: {
     tier: 1,
     id: 'normal',
@@ -7767,7 +7812,8 @@ export interface DiabloDifficultyMultipliers {
 }
 
 /**
- * Computes the Diablo-style difficulty multipliers for a given DifficultyTier (1 or 2) and Stage (1..5):
+ * Computes the Diablo-style difficulty multipliers for a given DifficultyTier (0, 1, or 2) and Stage (1..5):
+ * - On Difficulty 0 (`Детский`): weaker/slower enemies, normal XP progression.
  * - On Difficulty 1 (`Обычная`): all multipliers are `1.0`.
  * - On Difficulty 2 (`Кошмар / Nightmare`):
  *   - Even on Stage 1, every enemy is stronger in HP and attack damage than Stage 5 of Normal Difficulty!
@@ -7780,6 +7826,18 @@ export function getDiabloDifficultyMultipliers(
   stage: LabyrinthStageId = 1
 ): DiabloDifficultyMultipliers {
   const clampedStage = Math.max(1, Math.min(5, Math.round(stage || 1))) as 1 | 2 | 3 | 4 | 5;
+  if (difficulty === 0) {
+    return {
+      difficulty: 0,
+      stage: clampedStage,
+      hpMultiplier: 0.55,
+      damageMultiplier: 0.4,
+      moveSpeedMultiplier: 0.78,
+      projectileSpeedMultiplier: 0.7,
+      attackCadenceMultiplier: 0.7,
+      xpMultiplier: MAP_PROGRESSION_XP_MULTIPLIERS[clampedStage - 1] ?? 1.0,
+    };
+  }
   if (difficulty <= 1) {
     return {
       difficulty: 1,
@@ -8078,6 +8136,27 @@ export function getUnlockedStageForDifficulty(
 }
 
 /**
+ * Resolves the default selected start stage on the Title Screen:
+ * - New profile (unlockedStageD1 === 1 && playerLevel === 1 && playerXp === 0) -> Stage 0 (Tutorial)
+ * - Otherwise -> highest unlocked stage (1..5) for the selected difficulty
+ */
+export function resolveDefaultStartStage(
+  profile: Pick<
+    CharacterProfileData,
+    'unlockedStageD1' | 'unlockedStageD2' | 'playerLevel' | 'playerXp' | 'selectedDifficulty'
+  >
+): LabyrinthStageId {
+  if (
+    profile.unlockedStageD1 === 1 &&
+    profile.playerLevel === 1 &&
+    profile.playerXp === 0
+  ) {
+    return 0;
+  }
+  return getUnlockedStageForDifficulty(profile, profile.selectedDifficulty);
+}
+
+/**
  * Unlocks the next Labyrinth stage (up to 5) on the given difficulty when the player clears a stage.
  */
 export function unlockStageForCharacter(
@@ -8087,7 +8166,7 @@ export function unlockStageForCharacter(
 ): CharacterProfileData {
   const clamped = Math.max(1, Math.min(5, Math.round(unlockedStage))) as 1 | 2 | 3 | 4 | 5;
   const nextD1 =
-    difficulty === 1
+    difficulty <= 1
       ? (Math.max(profile.unlockedStageD1, clamped) as 1 | 2 | 3 | 4 | 5)
       : profile.unlockedStageD1;
   const nextD2 =
@@ -8115,7 +8194,7 @@ export function unlockDifficultyOnWormBossKill(
   const updatedProfile: CharacterProfileData = {
     ...profile,
     unlockedStageD1: 5,
-    highestUnlockedStage: profile.selectedDifficulty === 1 ? 5 : profile.unlockedStageD2,
+    highestUnlockedStage: profile.selectedDifficulty <= 1 ? 5 : profile.unlockedStageD2,
     highestUnlockedDifficulty: 2,
     updatedAtMs: Date.now(),
   };
@@ -8343,7 +8422,7 @@ export function computePlayerVitalsAfterXpGain(params: {
   };
 }
 
-export type ControlSchemeId = 'alt_aim' | 'alternative' | 'mobile';
+export type ControlSchemeId = 'alt_aim' | 'mobile';
 
 export interface AltAimOptions {
   modifierKey: 'alt' | 'shift';
@@ -8367,13 +8446,50 @@ export function sanitizeAltAimOptions(raw: unknown): AltAimOptions {
   return { modifierKey, lmbQuickCast, sensitivity };
 }
 
+export function detectMobileTouchDevice(env?: {
+  userAgent?: string;
+  platform?: string;
+  maxTouchPoints?: number;
+  coarsePointer?: boolean;
+  finePointer?: boolean;
+}): boolean {
+  const ua = env?.userAgent ?? (typeof navigator !== 'undefined' ? navigator.userAgent || '' : '');
+  const platform =
+    env?.platform ?? (typeof navigator !== 'undefined' ? navigator.platform || '' : '');
+  const maxTouchPoints =
+    env?.maxTouchPoints ?? (typeof navigator !== 'undefined' ? navigator.maxTouchPoints || 0 : 0);
+  const coarsePointer =
+    env?.coarsePointer ??
+    (typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? window.matchMedia('(pointer: coarse)').matches
+      : false);
+  const finePointer =
+    env?.finePointer ??
+    (typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? window.matchMedia('(pointer: fine)').matches
+      : false);
+
+  if (/Android|iPhone|iPad|iPod|Mobile|webOS|BlackBerry|IEMobile|Opera Mini/i.test(ua)) {
+    return true;
+  }
+  if (/Mac/i.test(platform) && maxTouchPoints > 1 && !finePointer) {
+    return true;
+  }
+  if (coarsePointer && !finePointer) {
+    return true;
+  }
+  return false;
+}
+
 export function migrateControlScheme(
   saved: string | null,
   isTouchDevice: boolean
 ): ControlSchemeId {
-  if (saved === 'classic') return 'alt_aim';
-  if (saved === 'alt_aim' || saved === 'alternative' || saved === 'mobile') {
+  if (saved === 'alt_aim' || saved === 'mobile') {
     return saved;
+  }
+  if (saved === 'classic' || saved === 'alternative') {
+    return 'alt_aim';
   }
   return isTouchDevice ? 'mobile' : 'alt_aim';
 }
@@ -8382,12 +8498,12 @@ export const ALTERNATIVE_QUICK_CAST_QUALITY = 20;
 
 /**
  * Resolves the effective cast mode and gesture accuracy based on the active control scheme.
- * - Quick casts ([Space] or short click/tap without drawing) in 'alt_aim', 'alternative',
- *   and 'mobile' modes evaluate as 'quick' at 20% spell power (ALTERNATIVE_QUICK_CAST_QUALITY = 20).
+ * - Quick casts ([Space] or short click/tap without drawing) in 'alt_aim' and 'mobile' modes
+ *   evaluate as 'quick' at 20% spell power (ALTERNATIVE_QUICK_CAST_QUALITY = 20).
  * - Leaves 'voice' and 'drawn' / 'voice_and_drawn' untouched.
  */
 export function resolveControlSchemeCastParams(params: {
-  controlScheme: ControlSchemeId | 'classic';
+  controlScheme: ControlSchemeId | 'classic' | 'alternative';
   rawCastMode: CastInputMode;
   rawGestureAccuracy: number;
 }): {

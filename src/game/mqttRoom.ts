@@ -290,7 +290,7 @@ export function sanitizeCharacterProfile(
 
   const selectedDifficulty = clampInt(
     raw.selectedDifficulty,
-    1,
+    0,
     highestUnlockedDifficulty,
     1
   ) as DifficultyTier;

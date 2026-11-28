@@ -40,6 +40,8 @@ import {
   SwordElementId,
   DASH_DISTANCE_M,
   DASH_COOLDOWN_SEC,
+  KIDS_DASH_COOLDOWN_SEC,
+  KIDS_MANA_REGEN_MULTIPLIER,
   DASH_DURATION_SEC,
   DASH_IFRAME_SEC,
   formatKeyCodeLabel,
@@ -1086,7 +1088,7 @@ export class ArcaneWorldEngine {
   public testInvulnerable = false;
   public simplifiedGraphics = false;
   public graphicsQuality: GraphicsQuality = 'high';
-  public controlScheme: ControlSchemeId = 'alternative';
+  public controlScheme: ControlSchemeId = 'alt_aim';
   private interactKeyCode = 'KeyE';
   private radarEnabled = true;
   public tookDamageThisStage = false;
@@ -1728,7 +1730,7 @@ export class ArcaneWorldEngine {
    * with all its stats, and wild pet sanctuaries are not re-spawned.
    */
   public setDifficultyTier(tier: DifficultyTier) {
-    this.difficultyTier = tier === 2 ? 2 : 1;
+    this.difficultyTier = tier === 2 ? 2 : tier === 0 ? 0 : 1;
     this.pushHudSnapshot();
   }
 
@@ -4766,6 +4768,21 @@ export class ArcaneWorldEngine {
             new THREE.Vector3(-12, 0, -32),
           ];
     treeSpots.forEach((p, i) => this.spawnTreeNode(p, i));
+    if (this.difficultyTier === 0 && this.labyrinthStage >= 1 && treeSpots.length > 0) {
+      const extraTreeOffsets: Array<[number, number]> = [
+        [3.2, 2.6],
+        [-3.2, 2.6],
+        [3.2, -2.6],
+        [-3.2, -2.6],
+      ];
+      for (let k = 0; k < 4; k++) {
+        const baseSpot = treeSpots[Math.floor((k * treeSpots.length) / 4) % treeSpots.length];
+        const [ox, oz] = extraTreeOffsets[k];
+        const extraPos = new THREE.Vector3(baseSpot.x + ox, 0, baseSpot.z + oz);
+        this.resolveLabyrinthCollisions(extraPos, 1.35);
+        this.spawnTreeNode(extraPos, treeSpots.length + k);
+      }
+    }
 
     const herbSpots =
       this.labyrinthStage === 0
@@ -4800,6 +4817,20 @@ export class ArcaneWorldEngine {
             new THREE.Vector3(-28, 0, -44),
           ];
     herbSpots.forEach((p, i) => this.spawnHerbNode(p, i));
+    if (this.difficultyTier === 0 && this.labyrinthStage >= 1 && herbSpots.length > 0) {
+      const extraHerbOffsets: Array<[number, number]> = [
+        [2.8, 2.2],
+        [-2.8, -2.2],
+        [2.4, -2.8],
+      ];
+      for (let k = 0; k < 3; k++) {
+        const baseSpot = herbSpots[Math.floor((k * herbSpots.length) / 3) % herbSpots.length];
+        const [ox, oz] = extraHerbOffsets[k];
+        const extraPos = new THREE.Vector3(baseSpot.x + ox, 0, baseSpot.z + oz);
+        this.resolveLabyrinthCollisions(extraPos, 1.0);
+        this.spawnHerbNode(extraPos, herbSpots.length + k);
+      }
+    }
 
     // 3. Physics props for Telekinesis shields & Explosive Red Barrels along the Labyrinth (no grey obelisk towers!)
     const propSpots: Array<{ pos: THREE.Vector3; kind: PhysicsProp['kind']; name: string }> =
@@ -4904,6 +4935,9 @@ export class ArcaneWorldEngine {
         { pos: new THREE.Vector3(0, 0, -82), arch: 'boss_mage_1' },
       ];
       stage1Enemies.forEach((spec, idx) => {
+        if (this.difficultyTier === 0 && !spec.arch.startsWith('boss_') && idx % 3 === 1) {
+          return;
+        }
         this.spawnSingleEnemy(spec.arch, spec.pos, idx, 1);
       });
     } else if (this.labyrinthStage === 2) {
@@ -4933,6 +4967,9 @@ export class ArcaneWorldEngine {
         { pos: new THREE.Vector3(0, 0, -106), arch: 'boss_mage_2' },
       ];
       stage2Enemies.forEach((spec, idx) => {
+        if (this.difficultyTier === 0 && !spec.arch.startsWith('boss_') && idx % 3 === 1) {
+          return;
+        }
         this.spawnSingleEnemy(spec.arch, spec.pos, idx, 2);
       });
     } else if (this.labyrinthStage === 3) {
@@ -4969,6 +5006,9 @@ export class ArcaneWorldEngine {
         { pos: new THREE.Vector3(0, 0, -134), arch: 'boss_mage_3' },
       ];
       stage3Enemies.forEach((spec, idx) => {
+        if (this.difficultyTier === 0 && !spec.arch.startsWith('boss_') && idx % 3 === 1) {
+          return;
+        }
         this.spawnSingleEnemy(spec.arch, spec.pos, idx, 4);
       });
     } else if (this.labyrinthStage === 4) {
@@ -5015,6 +5055,9 @@ export class ArcaneWorldEngine {
         { pos: new THREE.Vector3(0, 0, -163), arch: 'boss_elemental_4' },
       ];
       stage4Enemies.forEach((spec, idx) => {
+        if (this.difficultyTier === 0 && !spec.arch.startsWith('boss_') && idx % 3 === 1) {
+          return;
+        }
         this.spawnSingleEnemy(spec.arch, spec.pos, idx, 6);
       });
     } else if (this.labyrinthStage === 5 && stage5Specs) {
@@ -5022,6 +5065,9 @@ export class ArcaneWorldEngine {
       // Populated with Mud Monsters (`mud_monster`), Cave Bears (`cave_bear`), Skeleton Archers (`skeleton_archer`),
       // Skeleton Hammer-Shield Warriors (`skeleton_hammer_shield`), and the Giant 3-Phase Splitting Worm Boss (`boss_worm_5_p1`)!
       stage5Specs.enemies.forEach((spec, idx) => {
+        if (this.difficultyTier === 0 && !spec.arch.startsWith('boss_') && idx % 3 === 1) {
+          return;
+        }
         this.spawnSingleEnemy(spec.arch, new THREE.Vector3(spec.x, 0, spec.z), idx, 8);
       });
     }
@@ -10032,8 +10078,9 @@ export class ArcaneWorldEngine {
       this.mapMode === 'labyrinth'
     );
 
-    // Roll ~1/9 regular non-boss, non-totem, non-Stage-0 mobs as Elite with a random affix
+    // Roll ~1/9 regular non-boss, non-totem, non-Stage-0 mobs as Elite with a random affix (disabled on Kids mode)
     const canBeElite =
+      this.difficultyTier !== 0 &&
       !arch.startsWith('boss_') &&
       !(this.mapMode === 'labyrinth' && this.labyrinthStage === 0);
     const eliteAffix: EliteAffixId | null =
@@ -12586,7 +12633,7 @@ export class ArcaneWorldEngine {
     }
 
     this.dashTimer = DASH_DURATION_SEC;
-    this.dashCooldown = DASH_COOLDOWN_SEC;
+    this.dashCooldown = this.difficultyTier === 0 ? KIDS_DASH_COOLDOWN_SEC : DASH_COOLDOWN_SEC;
     this.dashInvulnTimer = DASH_IFRAME_SEC;
     this.spawnParticles(_v1.copy(this.playerPos).setY(1.0), 0x38bdf8, 14, 5.2);
     audioEngine.playSpellCast('wingardium', 80);
@@ -12986,7 +13033,11 @@ export class ArcaneWorldEngine {
         }
       }
 
-      for (let i = 0; i < AMBIENT_BIRD_ZONE_COUNT; i++) {
+      const birdCount =
+        this.difficultyTier === 0
+          ? Math.ceil(AMBIENT_BIRD_ZONE_COUNT * 1.5)
+          : AMBIENT_BIRD_ZONE_COUNT;
+      for (let i = 0; i < birdCount; i++) {
         const zc = zoneCenters[i % zoneCenters.length];
         const built = buildForestBirdMesh(this.critterAssetCache);
         const startPos = new THREE.Vector3(
@@ -13091,14 +13142,18 @@ export class ArcaneWorldEngine {
       }
     }
 
-    // Select 4 well-spaced wall faces across the corridor span
+    // Select well-spaced wall faces across the corridor span (+50% on Kids mode)
     const chosenWalls: typeof wallCandidates = [];
+    const scarabCount =
+      this.difficultyTier === 0
+        ? Math.round(AMBIENT_SCARAB_ZONE_COUNT * 1.5)
+        : AMBIENT_SCARAB_ZONE_COUNT;
     if (wallCandidates.length > 0) {
       wallCandidates.sort((a, b) => b.origin.z - a.origin.z);
-      for (let i = 0; i < AMBIENT_SCARAB_ZONE_COUNT; i++) {
+      for (let i = 0; i < scarabCount; i++) {
         const idx = Math.min(
           wallCandidates.length - 1,
-          Math.floor(((i + 0.5) / AMBIENT_SCARAB_ZONE_COUNT) * wallCandidates.length)
+          Math.floor(((i + 0.5) / scarabCount) * wallCandidates.length)
         );
         chosenWalls.push(wallCandidates[idx]);
       }
@@ -13447,7 +13502,8 @@ export class ArcaneWorldEngine {
     this.playerFearTimer = 0;
     this.playerSlowTimer = 0;
     this.playerMudBallSlowTimer = 0;
-    this.respawnWeaknessTimer = RESPAWN_DEBUFF_DURATION_SEC;
+    this.respawnWeaknessTimer =
+      this.difficultyTier === 0 ? 0 : RESPAWN_DEBUFF_DURATION_SEC;
     this.campfireTeleportChannel = null;
     this.lastHealFeedback = null;
 
@@ -13760,12 +13816,15 @@ export class ArcaneWorldEngine {
     // Wearable Artifact Bonuses (Gloves MP Regen +0.2..+1.0/s, Boots Move Speed +6..+22%)
     const artBonuses = getCombinedArtifactBonuses(this.equippedArtifacts);
 
-    // Mana Regeneration (multiplied by x1.5 while sleeping on bed, x1.5 near campfire or x3.0 near sheltered campfire!)
+    // Mana Regeneration (multiplied by x1.5 while sleeping on bed, x1.5 near campfire or x3.0 near sheltered campfire, x1.5 on Kids mode!)
     const catBonus = this.activeTamedPet?.species === 'cat' ? 0.6 : 0;
     const baseMpRegen = 1.6 + catBonus + batMpRegenBonus + artBonuses.mpRegenBonus;
+    const kidsMpRegenMult =
+      this.difficultyTier === 0 ? KIDS_MANA_REGEN_MULTIPLIER : 1.0;
     const effectiveMpRegen =
       (inLitCampfireAura ? baseMpRegen * campfireRegen.mpRegenMultiplier : baseMpRegen) *
-      sleepRegenMult;
+      sleepRegenMult *
+      kidsMpRegenMult;
     if (!this.isDowned) {
       this.mp = Math.min(this.maxMp, this.mp + dt * effectiveMpRegen);
     }
@@ -14341,7 +14400,9 @@ export class ArcaneWorldEngine {
           this.score += 2500;
           this.bestScore = Math.max(this.bestScore, this.score);
           audioEngine.playVictoryFanfare();
-          this.callbacks.onWormBossDefeated?.();
+          if (this.difficultyTier >= 1) {
+            this.callbacks.onWormBossDefeated?.();
+          }
           if (this.labyrinthMultiplayerMode === 'shared') {
             this.callbacks.onMultiplayerStageAdvance?.({
               stage: 5,
@@ -17284,7 +17345,9 @@ export class ArcaneWorldEngine {
           isStageBossDefeated(this.enemies, 5)
         ) {
           this.callbacks.onQuestEvent('defeat_boss_5', 1);
-          this.callbacks.onWormBossDefeated?.();
+          if (this.difficultyTier >= 1) {
+            this.callbacks.onWormBossDefeated?.();
+          }
         }
       }
     }

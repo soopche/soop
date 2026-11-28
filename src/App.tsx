@@ -5,6 +5,7 @@ import {
   BED_WOOD_COST,
   CAMPFIRE_WOOD_COST,
   DASH_COOLDOWN_SEC,
+  KIDS_DASH_COOLDOWN_SEC,
   CampfireRecipeId,
   CookedBatFoodItem,
   CookedBearFoodItem,
@@ -64,6 +65,7 @@ import {
   AltAimOptions,
   DEFAULT_ALT_AIM_OPTIONS,
   sanitizeAltAimOptions,
+  detectMobileTouchDevice,
   migrateControlScheme,
   LABYRINTH_MULTIPLAYER_MODES,
   LabyrinthMultiplayerMode,
@@ -84,6 +86,7 @@ import {
   DifficultyTier,
   getDiabloDifficultyMultipliers,
   getUnlockedStageForDifficulty,
+  resolveDefaultStartStage,
   unlockDifficultyOnWormBossKill,
   unlockStageForCharacter,
   WALL_WOOD_COST,
@@ -126,6 +129,9 @@ import {
   setActiveCharacterIdInStorage,
   type MqttRoomController,
 } from './game/mqttRoom';
+
+const GAMEPLAY_YOUTUBE_URL = 'https://www.youtube.com/';
+const GAMEPLAY_YOUTUBE_THUMB_URL = '';
 
 const INITIAL_COOLDOWNS: Record<SpellId, number> = {
   incendio: 0,
@@ -317,6 +323,7 @@ interface SpellDockGridProps {
   spellOrder?: readonly SpellId[];
   isMobileTouch?: boolean;
   keybinds?: KeybindMap;
+  difficultyTier?: DifficultyTier;
 }
 
 const SpellDockGrid = memo(
@@ -330,6 +337,7 @@ const SpellDockGrid = memo(
     spellOrder = SPELL_ORDER,
     isMobileTouch = false,
     keybinds,
+    difficultyTier = 1,
   }: SpellDockGridProps) {
     const svgPointsBySpell = useMemo(() => {
       const map = {} as Record<SpellId, string>;
@@ -348,7 +356,7 @@ const SpellDockGrid = memo(
       const sp = SPELLS[spId];
       const isSelected = selectedSpellId === spId;
       const cd = spellCooldowns?.[spId] || 0;
-      const maxCd = getSpellCooldownForLevel(spId, spellLevels[spId] || 1);
+      const maxCd = getSpellCooldownForLevel(spId, spellLevels[spId] || 1, difficultyTier);
       const onCooldown = cd > 0.05;
       const svgPoints = svgPointsBySpell[spId];
       const hotkeyLabel = getSpellHotkeyLabel(spId, keybinds);
@@ -556,10 +564,7 @@ export default function App() {
   const [masterVolume, setMasterVolume] = useState<number>(() =>
     Math.round(audioEngine.getMasterVolume() * 100)
   );
-  const isTouchDevice =
-    typeof window !== 'undefined' &&
-    ((typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches) ||
-      (typeof navigator !== 'undefined' && navigator.maxTouchPoints > 0));
+  const isTouchDevice = detectMobileTouchDevice();
   const [isNarrowViewport, setIsNarrowViewport] = useState<boolean>(() =>
     typeof window !== 'undefined' ? window.innerWidth < 768 : false
   );
@@ -569,12 +574,8 @@ export default function App() {
     /mac|iphone|ipad|ipod/i.test(navigator.platform || navigator.userAgent || '');
   const [controlScheme, setControlScheme] = useState<ControlSchemeId>(() => {
     try {
-      const saved = localStorage.getItem('vox_arcanum_control_scheme_v1');
-      const migrated = migrateControlScheme(saved, isTouchDevice);
-      if (saved === 'classic') {
-        localStorage.setItem('vox_arcanum_control_scheme_v1', migrated);
-      }
-      return migrated;
+      const saved = localStorage.getItem('vox_arcanum_control_scheme_v3');
+      return migrateControlScheme(saved, isTouchDevice);
     } catch {
       return isTouchDevice ? 'mobile' : 'alt_aim';
     }
@@ -708,6 +709,7 @@ export default function App() {
 
   // Multi-Character & Diablo Difficulty State
   const [accountModalOpen, setAccountModalOpen] = useState(false);
+  const [coopModalOpen, setCoopModalOpen] = useState(false);
   const [newCharNameInput, setNewCharNameInput] = useState('');
   const [characters, setCharacters] = useState<CharacterProfileData[]>(
     () => initialSessionRef.current!.characters
@@ -724,6 +726,9 @@ export default function App() {
   );
   const [unlockedStageD2, setUnlockedStageD2] = useState<1 | 2 | 3 | 4 | 5>(
     initialProfile.unlockedStageD2
+  );
+  const [selectedStartStage, setSelectedStartStage] = useState<LabyrinthStageId>(() =>
+    resolveDefaultStartStage(initialProfile)
   );
   const isApplyingCharacterRef = useRef(false);
 
@@ -870,6 +875,7 @@ export default function App() {
     gameState,
     mapMode,
     labyrinthMultiplayerMode,
+    selectedDifficulty,
     grimoireOpen,
     activeCharacterId,
     playerLevel,
@@ -895,6 +901,7 @@ export default function App() {
       gameState,
       mapMode,
       labyrinthMultiplayerMode,
+      selectedDifficulty,
       grimoireOpen,
       activeCharacterId,
       playerLevel,
@@ -919,6 +926,7 @@ export default function App() {
     gameState,
     mapMode,
     labyrinthMultiplayerMode,
+    selectedDifficulty,
     grimoireOpen,
     activeCharacterId,
     playerLevel,
@@ -948,8 +956,7 @@ export default function App() {
     setToastMessage(msg);
   }, []);
 
-  const isDesktopMouseLook = (scheme: ControlSchemeId) =>
-    scheme === 'alt_aim' || scheme === 'alternative';
+  const isDesktopMouseLook = (scheme: ControlSchemeId) => scheme === 'alt_aim';
 
   const isAltAimModifierCode = (code: string, mod: 'alt' | 'shift') =>
     mod === 'shift'
@@ -1052,16 +1059,14 @@ export default function App() {
       worldRef.current?.setTouchMoveVector(0, 0);
       worldRef.current?.setControlScheme(scheme);
       try {
-        localStorage.setItem('vox_arcanum_control_scheme_v1', scheme);
+        localStorage.setItem('vox_arcanum_control_scheme_v3', scheme);
       } catch {
         // Ignore storage errors
       }
       showToast(
         scheme === 'mobile'
-          ? '📱 Включено Сенсорное управление (Телефон)'
-          : scheme === 'alt_aim'
-          ? '🎯 Включён режим Alt-Aim: обзор мышью, [ПКМ] рисует руну, удержание [Alt] во время [ПКМ] позволяет доводить камеру без потери рисунка!'
-          : '⚡ Включён режим Лёгкое управление: обзор мышью, [ПКМ] рисует руну от жёлтой точки!'
+          ? '📱 Включено управление: Андроид / Телефон (Сенсор)'
+          : '💻 Включено управление: Компьютер (Мышь + Клавиатура)'
       );
     },
     [showToast]
@@ -1180,10 +1185,12 @@ export default function App() {
     setPlayerLevel(profile.playerLevel);
     setPlayerXp(profile.playerXp);
     setGestureMasteryLevel(profile.gestureMasteryLevel);
+    stateRef.current.selectedDifficulty = profile.selectedDifficulty;
     setSelectedDifficulty(profile.selectedDifficulty);
     setHighestUnlockedDifficulty(profile.highestUnlockedDifficulty);
     setUnlockedStageD1(profile.unlockedStageD1);
     setUnlockedStageD2(profile.unlockedStageD2);
+    setSelectedStartStage(resolveDefaultStartStage(profile));
     setEquippedStaffId(validatedEquip.equippedStaffId);
     setOwnedEquipment(validatedEquip.ownedEquipment);
     setOwnedArtifacts(validatedEquip.ownedArtifacts);
@@ -1532,12 +1539,20 @@ export default function App() {
         );
         return;
       }
+      stateRef.current.selectedDifficulty = tier;
       setSelectedDifficulty(tier);
+      const nextMaxUnlocked = getUnlockedStageForDifficulty(
+        { unlockedStageD1, unlockedStageD2 },
+        tier
+      );
+      setSelectedStartStage((prev) =>
+        prev === 0 ? 0 : (Math.min(prev, nextMaxUnlocked) as LabyrinthStageId)
+      );
       worldRef.current?.setDifficultyTier(tier);
       const def = DIFFICULTY_CATALOG[tier];
-      showToast(`⚔️ Выбрана ${def.name}!`);
+      showToast(`⚔️ Выбран режим: ${def.name}!`);
     },
-    [highestUnlockedDifficulty, showToast]
+    [highestUnlockedDifficulty, showToast, unlockedStageD1, unlockedStageD2]
   );
 
   // Selecting a different spell while Arcane Sword is active immediately dismisses the sword!
@@ -1704,6 +1719,7 @@ export default function App() {
         gestureMasteryLevel: st.gestureMasteryLevel,
         spellLevel,
         equippedArtifacts: st.equippedArtifacts,
+        difficultyTier: st.selectedDifficulty,
       });
 
       const castVector = world.castSpellInWorld({
@@ -2092,6 +2108,12 @@ export default function App() {
       },
       onWormBossDefeated: () => {
         setUnlockedStageD1(5);
+        if (stateRef.current.selectedDifficulty === 0) {
+          setQuestCompletedBanner(
+            '🎉 Победа в Детском режиме! Пройдите Обычную сложность, чтобы открыть Кошмар II.'
+          );
+          return;
+        }
         setHighestUnlockedDifficulty((prevDiff) => {
           if (prevDiff < 2) {
             setQuestCompletedBanner(
@@ -2476,7 +2498,7 @@ export default function App() {
 
   useEffect(() => {
     if (gameState !== 'title') return;
-    const onFirstTitlePointer = (e: PointerEvent) => {
+    const onTitleFullscreenGesture = (e: Event) => {
       if (document.fullscreenElement) return;
       const target = e.target instanceof HTMLElement ? e.target : null;
       if (target?.closest('[data-testid="title-fullscreen-btn"]')) return;
@@ -2487,9 +2509,21 @@ export default function App() {
         })
         .catch(() => {});
     };
-    window.addEventListener('pointerdown', onFirstTitlePointer, { once: true });
-    return () => window.removeEventListener('pointerdown', onFirstTitlePointer);
-  }, [gameState, lockEscapeKeyForFullscreen]);
+    const onTitleF11 = (e: KeyboardEvent) => {
+      if (e.code === 'F11') {
+        e.preventDefault();
+        toggleFullscreen();
+      }
+    };
+    window.addEventListener('pointerdown', onTitleFullscreenGesture, { capture: true });
+    window.addEventListener('click', onTitleFullscreenGesture, { capture: true });
+    window.addEventListener('keydown', onTitleF11);
+    return () => {
+      window.removeEventListener('pointerdown', onTitleFullscreenGesture, { capture: true });
+      window.removeEventListener('click', onTitleFullscreenGesture, { capture: true });
+      window.removeEventListener('keydown', onTitleF11);
+    };
+  }, [gameState, lockEscapeKeyForFullscreen, toggleFullscreen]);
 
   const handleStartGameWithMode = useCallback(
     (
@@ -2556,7 +2590,9 @@ export default function App() {
         roomSessionRef.current?.sendPlayerRespawn(Math.max(1, Math.round(worldRef.current.hp)));
       }
       showToast(
-        `✨ Вы воскресли ${res.locationLabel} (${res.percentRestored}% ОЗ/МП)! Слабость: −30% скорости на 2 мин (сон на кровати снимет за 30с).`
+        stateRef.current.selectedDifficulty === 0
+          ? `✨ Вы воскресли ${res.locationLabel} (${res.percentRestored}% ОЗ/МП · без дебаффа)!`
+          : `✨ Вы воскресли ${res.locationLabel} (${res.percentRestored}% ОЗ/МП)! Слабость: −30% скорости на 2 мин (сон на кровати снимет за 30с).`
       );
     }
   }, [showToast]);
@@ -2605,7 +2641,9 @@ export default function App() {
         roomSessionRef.current?.sendPlayerRespawn(Math.max(1, Math.round(worldRef.current.hp)));
       }
       showToast(
-        `✨ Вы воскресли ${res.locationLabel} (${res.percentRestored}% ОЗ/МП)! Слабость: −30% скорости на 2 мин (сон на кровати снимет за 30с).`
+        stateRef.current.selectedDifficulty === 0
+          ? `✨ Вы воскресли ${res.locationLabel} (${res.percentRestored}% ОЗ/МП · без дебаффа)!`
+          : `✨ Вы воскресли ${res.locationLabel} (${res.percentRestored}% ОЗ/МП)! Слабость: −30% скорости на 2 мин (сон на кровати снимет за 30с).`
       );
     } else {
       worldRef.current?.resetRun(stateRef.current.mapMode);
@@ -2847,6 +2885,10 @@ export default function App() {
           setBuildMenuOpen(false);
           return;
         }
+        if (coopModalOpen) {
+          setCoopModalOpen(false);
+          return;
+        }
         if (accountModalOpen) {
           setAccountModalOpen(false);
           return;
@@ -2868,9 +2910,14 @@ export default function App() {
         setEscHoldProgress(0);
       };
 
-      if (gameState === 'title' && (e.code === 'Enter' || e.code === 'Space')) {
+      if (
+        gameState === 'title' &&
+        !coopModalOpen &&
+        !accountModalOpen &&
+        (e.code === 'Enter' || e.code === 'Space')
+      ) {
         e.preventDefault();
-        handleStartGameWithMode(mapMode);
+        handleStartGameWithMode('labyrinth', labyrinthMultiplayerMode, selectedStartStage);
         return;
       }
 
@@ -3304,6 +3351,7 @@ export default function App() {
   }, [
     accountModalOpen,
     buildMenuOpen,
+    coopModalOpen,
     gameState,
     grimoireOpen,
     grimoireTab,
@@ -3316,9 +3364,11 @@ export default function App() {
     handleStartGameWithMode,
     handleTogglePause,
     handleUsePotion,
+    labyrinthMultiplayerMode,
     listeningKeybindAction,
     mapMode,
     rebindKeyAction,
+    selectedStartStage,
     showControlsHelp,
     showToast,
     toggleRadar,
@@ -4520,417 +4570,464 @@ export default function App() {
       )}
 
       {/* =====================================================================
-          1. TITLE SCREEN OVERLAY (Mode 1 Arena PvP + Mode 2 3-Stage Labyrinth)
+          1. TITLE SCREEN OVERLAY (Clean Release-Ready Left Obsidian Sidebar)
          ===================================================================== */}
-      {gameState === 'title' && (
-        <div
-          className="fixed inset-0 z-30 flex flex-col justify-between p-6 md:p-10 pointer-events-none overflow-y-auto"
-          style={{
-            background:
-              'linear-gradient(90deg, rgba(9, 8, 13, 0.93) 0%, rgba(9, 8, 13, 0.74) 55%, rgba(9, 8, 13, 0.25) 100%)',
-          }}
-        >
-          <div className="max-w-2xl my-auto space-y-4 pointer-events-auto">
-            {!isFullscreen && (
-              <button
-                type="button"
-                data-testid="title-fullscreen-btn"
-                onClick={toggleFullscreen}
-                className="w-full px-4 py-2.5 rounded-xl border-2 border-[#fde047] bg-gradient-to-r from-[#1e1b2e]/95 via-[#132638]/95 to-[#2b1f10]/95 text-xs sm:text-sm font-bold text-[#fde047] hover:text-white hover:border-[#38bdf8] shadow-[0_0_20px_rgba(56,189,248,0.35)] transition-all cursor-pointer flex items-center justify-center gap-2 text-center animate-pulse"
-              >
-                <span>
-                  🖥️ Для лучшего обзора нажмите <span className="text-[#38bdf8]">[F11]</span> или кликните сюда — ПОЛНЫЙ ЭКРАН [⛶]
-                </span>
-              </button>
-            )}
-            <div className="space-y-2">
-              <svg
-                viewBox="0 0 420 110"
-                className="w-full max-w-[360px] h-auto overflow-visible"
-                role="img"
-                aria-label="VOX ARCANUM: Магия Голоса и Жеста"
-              >
-                <defs>
-                  <linearGradient id="arcaneGold" x1="0%" y1="0%" x2="100%" y2="100%">
-                    <stop offset="0%" stopColor="#fde047" />
-                    <stop offset="55%" stopColor="#f59e0b" />
-                    <stop offset="100%" stopColor="#b45309" />
-                  </linearGradient>
-                </defs>
-                <g transform="translate(42, 52)">
-                  <circle
-                    cx="0"
-                    cy="0"
-                    r="34"
-                    fill="#120f1d"
-                    stroke="url(#arcaneGold)"
-                    strokeWidth="2.5"
-                  />
-                  <polygon
-                    points="0,-26 23,14 -23,14"
-                    fill="none"
-                    stroke="#38bdf8"
-                    strokeWidth="2"
-                  />
-                  <polygon
-                    points="0,26 23,-14 -23,-14"
-                    fill="none"
-                    stroke="url(#arcaneGold)"
-                    strokeWidth="1.6"
-                  />
-                  <circle cx="0" cy="0" r="6" fill="#38bdf8" />
-                </g>
-
-                <text
-                  x="92"
-                  y="48"
-                  fill="url(#arcaneGold)"
-                  fontFamily="Cinzel, Georgia, serif"
-                  fontWeight="800"
-                  fontSize="34"
-                  letterSpacing="3"
-                >
-                  VOX ARCANUM
-                </text>
-                <line
-                  x1="92"
-                  y1="60"
-                  x2="405"
-                  y2="60"
-                  stroke="#f59e0b"
-                  strokeWidth="1.5"
-                  strokeOpacity="0.55"
-                />
-                <text
-                  x="92"
-                  y="82"
-                  fill="#e2d9f3"
-                  fontFamily="Plus Jakarta Sans, sans-serif"
-                  fontWeight="600"
-                  fontSize="13.5"
-                  letterSpacing="2"
-                >
-                  5 УРОВНЕЙ ЛАБИРИНТА · ГОЛОС [R] И ЖЕСТЫ
-                </text>
-              </svg>
-
-              <p className="text-xs md:text-sm text-[#d8d0e5] leading-relaxed max-w-xl">
-                Произносите заклинания по кнопке <strong>[R]</strong> (<strong>«Огонь»</strong>, <strong>«Лед»</strong>, <strong>«Хил»</strong>) или рисуйте палочкой <strong>[ПКМ]</strong>. Пройдите 5 этапов Лабиринта с Боссами, сохраняйте прокачку на аккаунте и откройте <strong>Сложность II: Кошмар (Diablo)</strong>!
-              </p>
-            </div>
-
-            {/* COMPACT CHARACTER SWITCHER PANEL (Only Character Name & Unlocked Stages!) */}
-            <div
-              data-testid="title-account-panel"
-              className="px-3 py-2 rounded-xl border border-[#3b3154] bg-[#120f1d]/95 flex flex-wrap items-center justify-between gap-2 shadow-xl"
-            >
-              <div className="flex flex-wrap items-center gap-1.5">
-                {characters.map((ch) => {
-                  const isActive = ch.id === activeCharacterId;
-                  const unlockedSt = getUnlockedStageForDifficulty(ch, ch.selectedDifficulty);
-                  return (
-                    <div
-                      key={ch.id}
-                      className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border text-xs font-mono-num transition-colors ${
-                        isActive
-                          ? 'bg-[#2a1f10] border-[#f59e0b] text-[#fde047] font-bold'
-                          : 'bg-[#171324] border-[#3b3154] text-[#cbd5e1]'
-                      }`}
-                    >
-                      <button
-                        type="button"
-                        data-testid={`switch-char-${ch.id}`}
-                        onClick={() => handleSwitchCharacter(ch.id)}
-                        className="cursor-pointer hover:underline"
-                      >
-                        {ch.name} · Пройдено ур.: {unlockedSt}/5
-                      </button>
-                      {characters.length > 1 && (
-                        <button
-                          type="button"
-                          title={`Удалить ${ch.name}`}
-                          data-testid={`quick-delete-char-${ch.id}`}
-                          onClick={() => handleDeleteCharacter(ch.id)}
-                          className="ml-1 text-[#f87171] hover:text-[#ef4444] font-bold cursor-pointer"
-                        >
-                          ×
-                        </button>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-
-              <div className="flex items-center gap-1.5">
+      {gameState === 'title' && (() => {
+        const titleMaxUnlocked = getUnlockedStageForDifficulty(
+          { unlockedStageD1, unlockedStageD2 },
+          selectedDifficulty
+        );
+        return (
+          <div
+            data-testid="title-screen-overlay"
+            className="fixed inset-0 z-30 pointer-events-none overflow-y-auto"
+            style={{
+              background:
+                'linear-gradient(90deg, rgba(8, 7, 14, 0.78) 0%, rgba(8, 7, 14, 0.34) 36%, rgba(8, 7, 14, 0.04) 68%, rgba(8, 7, 14, 0.16) 100%)',
+            }}
+          >
+            <div className="relative min-h-full w-full flex flex-col justify-between p-4 sm:p-6 md:p-8 gap-4">
+              {/* TOP-RIGHT CORNER: Compact Profile Pill + Square Fullscreen Icon Button */}
+              <div className="flex items-center justify-end gap-2 pointer-events-auto sm:fixed sm:top-5 sm:right-6 sm:z-40">
                 <button
                   type="button"
                   data-testid="open-account-modal-btn"
                   onClick={() => setAccountModalOpen(true)}
-                  className="px-2.5 py-1 rounded-lg bg-[#251f38] hover:bg-[#332a4d] border border-[#a855f7] text-[11px] font-bold text-[#e9d5ff] cursor-pointer"
+                  className="h-10 px-3.5 rounded-full border border-[#c8a252]/50 hover:border-[#f3c65f] bg-[#0c0a14]/88 backdrop-blur-md text-xs sm:text-[13px] font-semibold text-[#f3df9e] hover:text-white shadow-lg transition-colors cursor-pointer whitespace-nowrap flex items-center gap-1.5"
                 >
-                  👤 Сменить / Создать
+                  <span aria-hidden="true">🧙</span>
+                  <span className="max-w-[160px] truncate">{pvpPlayerName}</span>
+                  <span className="text-[#c8a252]" aria-hidden="true">•</span>
+                  <span className="font-mono-num text-[#fde047]">{titleMaxUnlocked}/5</span>
                 </button>
-              </div>
-            </div>
-
-            {/* COMPACT SINGLE-LINE CO-OP BAR (MQTT WebSocket, 2-Digit Room Code) */}
-            <div
-              data-testid="title-coop-room-panel"
-              className="px-3 py-2 rounded-xl border border-[#22c55e]/60 bg-[#101c18]/95 flex flex-wrap items-center gap-2 shadow-xl"
-            >
-              <button
-                type="button"
-                data-testid="title-create-room-btn"
-                onClick={() => {
-                  const code = generateTwoDigitRoomCode();
-                  setPvpRoom(code);
-                  connectMultiplayerRoom(code, pvpPlayerName);
-                }}
-                className="px-3 py-1.5 rounded-lg bg-[#15803d] hover:bg-[#16a34a] text-white text-xs font-bold cursor-pointer shrink-0"
-              >
-                Создать комнату
-              </button>
-
-              {pvpRoom && (
-                <>
-                  <span
-                    data-testid="title-room-status"
-                    className="text-sm font-extrabold font-mono-num text-[#4ade80] tracking-wide px-1.5"
-                  >
-                    Код: {pvpRoom} | Игроков: {remotePlayers.length + 1}
-                  </span>
-                  <button
-                    type="button"
-                    data-testid="title-launch-room-btn"
-                    onClick={() => {
-                      roomSessionRef.current?.sendStartGame(1);
-                      handleStartGameWithMode('labyrinth', 'shared', 1);
-                    }}
-                    className="px-3 py-1.5 rounded-lg bg-[#22c55e] hover:bg-[#4ade80] text-[#09080d] text-xs font-extrabold cursor-pointer shrink-0"
-                  >
-                    Начать игру
-                  </button>
-                </>
-              )}
-
-              <div className="flex items-center gap-1.5 ml-auto">
-                <input
-                  type="text"
-                  inputMode="numeric"
-                  value={roomInputCode}
-                  onChange={(e) =>
-                    setRoomInputCode(e.target.value.replace(/\D/g, '').slice(0, 2))
-                  }
-                  placeholder="42"
-                  maxLength={2}
-                  aria-label="Код комнаты (2 цифры)"
-                  data-testid="title-room-code-input"
-                  className="w-14 px-2 py-1.5 rounded-lg bg-[#090d0b] border border-[#22c55e]/60 text-xs text-center font-bold text-white font-mono-num focus:outline-none focus:border-[#4ade80]"
-                />
                 <button
                   type="button"
-                  data-testid="title-join-room-btn"
-                  onClick={() => {
-                    const parsed = parseTwoDigitRoomCode(roomInputCode);
-                    if (!parsed) {
-                      showToast('Введите 2 цифры кода комнаты (10–99)');
-                      return;
-                    }
-                    setPvpRoom(parsed);
-                    connectMultiplayerRoom(parsed, pvpPlayerName);
-                  }}
-                  className="px-3 py-1.5 rounded-lg bg-[#1e293b] hover:bg-[#334155] border border-[#38bdf8] text-[#bae6fd] text-xs font-bold cursor-pointer shrink-0"
+                  data-testid="title-fullscreen-btn"
+                  onClick={toggleFullscreen}
+                  title={isFullscreen ? 'Выйти из полного экрана [F11]' : 'Нажмите куда угодно на экран или [F11] для полного экрана'}
+                  aria-label={isFullscreen ? 'Свернуть F11' : 'Полный экран F11'}
+                  className={`h-10 px-3 rounded-xl border bg-[#0c0a14]/88 backdrop-blur-md text-xs font-semibold text-[#f3df9e] hover:text-white shadow-lg transition-colors cursor-pointer flex items-center justify-center gap-1.5 shrink-0 whitespace-nowrap ${
+                    isFullscreen
+                      ? 'border-[#c8a252]/50 hover:border-[#f3c65f]'
+                      : 'border-[#f3c65f] shadow-[0_0_16px_rgba(243,198,95,0.4)] hover:border-[#fef08a]'
+                  }`}
                 >
-                  Войти
+                  <svg
+                    viewBox="0 0 24 24"
+                    className="w-4 h-4 shrink-0"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="2"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    aria-hidden="true"
+                  >
+                    {isFullscreen ? (
+                      <>
+                        <path d="M8 3v3a2 2 0 0 1-2 2H3" />
+                        <path d="M21 8h-3a2 2 0 0 1-2-2V3" />
+                        <path d="M3 16h3a2 2 0 0 1 2 2v3" />
+                        <path d="M16 21v-3a2 2 0 0 1 2-2h3" />
+                      </>
+                    ) : (
+                      <>
+                        <path d="M4 9V4h5" />
+                        <path d="M20 9V4h-5" />
+                        <path d="M4 15v5h5" />
+                        <path d="M20 15v5h-5" />
+                      </>
+                    )}
+                  </svg>
+                  <span>{isFullscreen ? 'Свернуть' : 'Полный экран'}</span>
+                  <span
+                    data-testid="title-fullscreen-f11-hint"
+                    className="px-1.5 py-0.5 rounded bg-[#f3c65f]/20 border border-[#f3c65f]/75 text-[10px] font-mono-num font-bold text-[#fef08a] leading-none animate-pulse"
+                  >
+                    F11
+                  </span>
+                </button>
+              </div>
+
+              {/* LEFT DARK OBSIDIAN TRANSLUCENT SIDEBAR */}
+              <div className="my-auto flex flex-col items-center sm:items-start pointer-events-none">
+                <aside
+                  data-testid="title-left-sidebar"
+                  className="w-full max-w-[330px] sm:max-w-[360px] rounded-2xl border border-[#c8a252]/45 bg-[#0c0a14]/88 backdrop-blur-md p-5 flex flex-col gap-3.5 shadow-[0_24px_64px_rgba(0,0,0,0.68)] pointer-events-auto"
+                >
+                  {/* 1. Compact Golden Emblem + VOX ARCANUM Header */}
+                  <div className="flex items-center gap-3 pb-1">
+                    <svg
+                      viewBox="0 0 64 64"
+                      className="w-12 h-12 shrink-0"
+                      role="img"
+                      aria-label="Эмблема Vox Arcanum"
+                    >
+                      <defs>
+                        <linearGradient id="titleArcaneGold" x1="0%" y1="0%" x2="100%" y2="100%">
+                          <stop offset="0%" stopColor="#fef08a" />
+                          <stop offset="55%" stopColor="#e6b043" />
+                          <stop offset="100%" stopColor="#a16207" />
+                        </linearGradient>
+                      </defs>
+                      <circle
+                        cx="32"
+                        cy="32"
+                        r="28"
+                        fill="#0e0c18"
+                        stroke="url(#titleArcaneGold)"
+                        strokeWidth="2.4"
+                      />
+                      <polygon
+                        points="32,10 51,43 13,43"
+                        fill="none"
+                        stroke="#38bdf8"
+                        strokeWidth="2"
+                      />
+                      <polygon
+                        points="32,54 51,21 13,21"
+                        fill="none"
+                        stroke="url(#titleArcaneGold)"
+                        strokeWidth="1.8"
+                      />
+                      <circle cx="32" cy="32" r="5" fill="#38bdf8" />
+                    </svg>
+                    <div className="min-w-0 flex-1">
+                      <h1
+                        className="text-[22px] sm:text-[25px] font-bold tracking-[0.11em] leading-none whitespace-nowrap"
+                        style={{
+                          fontFamily: 'Cinzel, Georgia, serif',
+                          backgroundImage:
+                            'linear-gradient(180deg, #fef08a 0%, #e5ae47 58%, #b3761d 100%)',
+                          WebkitBackgroundClip: 'text',
+                          color: 'transparent',
+                        }}
+                      >
+                        VOX ARCANUM
+                      </h1>
+                      <div className="mt-2 h-[1px] w-full bg-gradient-to-r from-[#c8a252]/75 via-[#c8a252]/35 to-transparent" />
+                    </div>
+                  </div>
+
+                  {/* 2. Primary Glowing Golden PLAY Button */}
+                  <button
+                    type="button"
+                    data-start="true"
+                    data-testid="title-play-btn"
+                    onClick={() =>
+                      handleStartGameWithMode(
+                        'labyrinth',
+                        labyrinthMultiplayerMode,
+                        selectedStartStage
+                      )
+                    }
+                    className="w-full py-3.5 px-5 rounded-xl border-2 border-[#f3c65f] bg-gradient-to-b from-[#6e4c17]/95 via-[#49310c]/95 to-[#2c1c06]/95 hover:from-[#855c1d] hover:via-[#5a3d10] hover:to-[#382409] text-[#fef08a] hover:text-white text-xl sm:text-2xl font-extrabold tracking-[0.12em] uppercase shadow-[0_0_24px_rgba(245,180,66,0.38),inset_0_1px_0_rgba(255,244,198,0.45)] transition-all active:scale-[0.98] cursor-pointer flex items-center justify-center gap-2 whitespace-nowrap"
+                  >
+                    <span className="text-base sm:text-lg" aria-hidden="true">▶</span>
+                    <span>ИГРАТЬ</span>
+                  </button>
+
+                  {/* 3. Quick Stage Selector Row (0..5) */}
+                  <div
+                    data-testid="title-stage-selector"
+                    className="grid grid-cols-6 gap-1.5"
+                  >
+                    {([0, 1, 2, 3, 4, 5] as const).map((stageNum) => {
+                      const isStageUnlocked = stageNum === 0 || stageNum <= titleMaxUnlocked;
+                      const isSelected = selectedStartStage === stageNum;
+                      return (
+                        <button
+                          key={stageNum}
+                          type="button"
+                          data-testid={`start-stage-${stageNum}`}
+                          title={
+                            stageNum === 0
+                              ? 'Обучение (Уровень 0)'
+                              : isStageUnlocked
+                              ? `Уровень ${stageNum}`
+                              : `Сначала пройдите Уровень ${stageNum - 1}`
+                          }
+                          aria-pressed={isSelected}
+                          onClick={() => {
+                            if (!isStageUnlocked) {
+                              showToast(`🔒 Сначала пройдите Уровень ${stageNum - 1}`);
+                              return;
+                            }
+                            setSelectedStartStage(stageNum);
+                          }}
+                          className={`relative h-11 rounded-xl font-mono-num font-bold text-base transition-all cursor-pointer flex items-center justify-center ${
+                            stageNum === 0
+                              ? isSelected
+                                ? 'bg-[#0f4c3a] border-2 border-[#f3c65f] text-[#fef08a] shadow-[0_0_14px_rgba(243,198,95,0.5)]'
+                                : 'bg-[#0b3529]/90 hover:bg-[#104737] border border-[#22c55e]/60 text-[#6ee7b7]'
+                              : isSelected && isStageUnlocked
+                              ? 'bg-gradient-to-b from-[#6e4e1c] to-[#3c280b] border-2 border-[#f3c65f] text-[#fef08a] shadow-[0_0_16px_rgba(243,198,95,0.55)]'
+                              : isStageUnlocked
+                              ? 'bg-[#171425]/95 hover:bg-[#221d36] border border-[#3f355c] text-[#d4cde3] hover:text-white hover:border-[#c8a252]/70'
+                              : 'bg-[#120f1c]/80 border border-[#29223b] text-[#64748b] hover:border-[#3b3154]'
+                          }`}
+                        >
+                          <span>{stageNum}</span>
+                          {!isStageUnlocked && (
+                            <span
+                              className="absolute top-0.5 right-0.5 text-[9px] leading-none opacity-80"
+                              aria-hidden="true"
+                            >
+                              🔒
+                            </span>
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {/* 4. 3-Segment Difficulty Pill Toggle (Детский / Обычная / Кошмар) */}
+                  <div
+                    data-testid="title-difficulty-toggle"
+                    className="grid grid-cols-3 p-1 rounded-full bg-[#110e1c]/95 border border-[#3b3154]/85 gap-1"
+                  >
+                    <button
+                      type="button"
+                      data-testid="select-difficulty-0"
+                      aria-pressed={selectedDifficulty === 0}
+                      onClick={() => handleSelectDifficultyTier(0)}
+                      className={`py-1.5 px-2 rounded-full text-xs font-bold transition-all cursor-pointer whitespace-nowrap text-center ${
+                        selectedDifficulty === 0
+                          ? 'bg-[#0f3d2e] border border-[#34d399] text-[#d1fae5] shadow-[0_0_10px_rgba(16,185,129,0.35)]'
+                          : 'border border-transparent text-[#6ee7b7]/80 hover:text-[#a7f3d0]'
+                      }`}
+                    >
+                      Детский
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="select-difficulty-1"
+                      aria-pressed={selectedDifficulty === 1}
+                      onClick={() => handleSelectDifficultyTier(1)}
+                      className={`py-1.5 px-2 rounded-full text-xs font-bold transition-all cursor-pointer whitespace-nowrap text-center ${
+                        selectedDifficulty === 1
+                          ? 'bg-[#252038] border border-[#e6be6a] text-[#fff8e7] shadow-[0_0_10px_rgba(230,190,106,0.32)]'
+                          : 'border border-transparent text-[#cbd5e1]/80 hover:text-white'
+                      }`}
+                    >
+                      Обычная
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="select-difficulty-2"
+                      aria-pressed={selectedDifficulty === 2}
+                      onClick={() => handleSelectDifficultyTier(2)}
+                      className={`py-1.5 px-2 rounded-full text-xs font-bold transition-all cursor-pointer whitespace-nowrap text-center flex items-center justify-center gap-1 ${
+                        selectedDifficulty === 2
+                          ? 'bg-[#4a141c] border border-[#f87171] text-[#fee2e2] shadow-[0_0_10px_rgba(239,68,68,0.4)]'
+                          : highestUnlockedDifficulty >= 2
+                          ? 'border border-transparent text-[#fca5a5]/85 hover:text-[#fecaca]'
+                          : 'border border-transparent text-[#85525d] opacity-80'
+                      }`}
+                    >
+                      <span>Кошмар</span>
+                      {highestUnlockedDifficulty < 2 && (
+                        <span className="text-[10px]" aria-hidden="true">🔒</span>
+                      )}
+                    </button>
+                  </div>
+
+                  {/* 5. Three Full-Width Dark Obsidian Buttons (Co-op + Arena/Polygon + Characters) */}
+                  <div className="flex flex-col gap-2 pt-0.5">
+                    <button
+                      type="button"
+                      data-testid="open-coop-modal-btn"
+                      onClick={() => setCoopModalOpen(true)}
+                      className="w-full py-3 px-4 rounded-xl bg-gradient-to-b from-[#151a26]/95 to-[#0b0e16]/95 hover:from-[#1c2333] hover:to-[#101521] border border-[#475569]/55 hover:border-[#c8a252]/75 text-[#f3cf7a] hover:text-[#fef08a] text-sm sm:text-[15px] font-bold tracking-[0.06em] uppercase shadow-[inset_0_1px_0_rgba(255,255,255,0.08)] transition-all active:scale-[0.99] cursor-pointer flex items-center justify-center gap-2 whitespace-nowrap"
+                    >
+                      <span aria-hidden="true">🤝</span>
+                      <span>ИГРА С ДРУГОМ</span>
+                      {pvpRoom && (
+                        <span
+                          data-testid="title-coop-active-badge"
+                          className="ml-1 px-2 py-0.5 rounded-full bg-[#0f3d2e] border border-[#34d399]/70 text-[10px] font-mono-num tracking-normal normal-case text-[#a7f3d0]"
+                        >
+                          Код {pvpRoom} · {remotePlayers.length + 1}
+                        </span>
+                      )}
+                    </button>
+
+                    <button
+                      type="button"
+                      data-testid="title-arena-btn"
+                      onClick={() => handleStartGameWithMode('arena')}
+                      className="w-full py-3 px-4 rounded-xl bg-gradient-to-b from-[#151a26]/95 to-[#0b0e16]/95 hover:from-[#1c2333] hover:to-[#101521] border border-[#475569]/55 hover:border-[#c8a252]/75 text-[#f3cf7a] hover:text-[#fef08a] text-sm sm:text-[15px] font-bold tracking-[0.06em] uppercase shadow-[inset_0_1px_0_rgba(255,255,255,0.08)] transition-all active:scale-[0.99] cursor-pointer flex items-center justify-center gap-2 whitespace-nowrap"
+                    >
+                      <span aria-hidden="true">⚔️</span>
+                      <span>ПОЛИГОН / АРЕНА</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      data-testid="title-characters-btn"
+                      onClick={() => setAccountModalOpen(true)}
+                      className="w-full py-3 px-4 rounded-xl bg-gradient-to-b from-[#151a26]/95 to-[#0b0e16]/95 hover:from-[#1c2333] hover:to-[#101521] border border-[#475569]/55 hover:border-[#c8a252]/75 text-[#f3cf7a] hover:text-[#fef08a] text-sm sm:text-[15px] font-bold tracking-[0.06em] uppercase shadow-[inset_0_1px_0_rgba(255,255,255,0.08)] transition-all active:scale-[0.99] cursor-pointer flex items-center justify-center gap-2 whitespace-nowrap"
+                    >
+                      <span aria-hidden="true">🧙</span>
+                      <span>ПЕРСОНАЖИ</span>
+                    </button>
+                  </div>
+                </aside>
+              </div>
+
+              {/* BOTTOM-RIGHT CORNER: Compact 16:9 YouTube Gameplay Card (Desktop/Tablet) + Tiny Pill (Mobile) */}
+              <div className="pointer-events-auto self-center sm:self-auto sm:fixed sm:bottom-6 sm:right-6 sm:z-30">
+                <a
+                  href={GAMEPLAY_YOUTUBE_URL}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  data-testid="title-youtube-card"
+                  className="hidden sm:block w-[210px] sm:w-[240px] rounded-2xl border border-[#c8a252]/45 hover:border-[#f3c65f] bg-[#0c0a14]/90 backdrop-blur-md p-2 shadow-[0_18px_42px_rgba(0,0,0,0.65)] transition-all group"
+                >
+                  <div className="relative w-full aspect-video rounded-xl overflow-hidden border border-[#2f2745] bg-[#130d1d]">
+                    {GAMEPLAY_YOUTUBE_THUMB_URL ? (
+                      <img
+                        src={GAMEPLAY_YOUTUBE_THUMB_URL}
+                        alt="Геймплей Vox Arcanum на YouTube"
+                        referrerPolicy="no-referrer"
+                        className="w-full h-full object-cover"
+                      />
+                    ) : (
+                      <div
+                        className="w-full h-full relative"
+                        style={{
+                          background:
+                            'radial-gradient(circle at 68% 42%, rgba(251, 146, 60, 0.55) 0%, rgba(180, 83, 9, 0.25) 32%, rgba(24, 18, 38, 0.96) 76%), linear-gradient(180deg, #1b152b 0%, #0d0a16 100%)',
+                        }}
+                      >
+                        {/* Subtle dark-fantasy stone dungeon & mage silhouette SVG */}
+                        <svg
+                          viewBox="0 0 240 135"
+                          className="w-full h-full opacity-90"
+                          aria-hidden="true"
+                        >
+                          <rect x="0" y="96" width="240" height="39" fill="#0d0a14" />
+                          <path
+                            d="M16 96 V34 L34 24 H66 V96 M172 96 V28 H212 V96"
+                            fill="#191426"
+                            stroke="#2e2545"
+                            strokeWidth="1.5"
+                          />
+                          {/* Wizard silhouette */}
+                          <path
+                            d="M78 44 L92 18 L103 44 Z M72 44 H108 L104 49 H76 Z M80 50 L72 98 H108 L98 50 Z"
+                            fill="#231c38"
+                            stroke="#4c3d75"
+                            strokeWidth="1.2"
+                          />
+                          {/* Cast flame sparks */}
+                          <circle cx="158" cy="54" r="18" fill="#f97316" fillOpacity="0.28" />
+                          <circle cx="164" cy="52" r="9" fill="#fde047" fillOpacity="0.45" />
+                          <circle cx="144" cy="40" r="2" fill="#fde047" />
+                          <circle cx="182" cy="46" r="2.2" fill="#fb923c" />
+                          <circle cx="174" cy="70" r="1.8" fill="#fde047" />
+                          <circle cx="148" cy="68" r="1.6" fill="#fb923c" />
+                        </svg>
+                      </div>
+                    )}
+                    <div className="absolute inset-0 flex items-center justify-center bg-black/15 group-hover:bg-black/5 transition-colors">
+                      <svg
+                        viewBox="0 0 68 48"
+                        className="w-12 h-8 drop-shadow-[0_4px_12px_rgba(0,0,0,0.65)] group-hover:scale-105 transition-transform"
+                        aria-hidden="true"
+                      >
+                        <path
+                          d="M66.52 7.74c-.78-2.93-2.49-5.41-5.42-6.19C55.79.13 34 0 34 0S12.21.13 6.9 1.55C3.97 2.33 2.27 4.81 1.48 7.74.06 13.05 0 24 0 24s.06 10.95 1.48 16.26c.78 2.93 2.49 5.41 5.42 6.19C12.21 47.87 34 48 34 48s21.79-.13 27.1-1.55c2.93-.78 4.64-3.26 5.42-6.19C67.94 34.95 68 24 68 24s-.06-10.95-1.48-16.26z"
+                          fill="#dc2626"
+                        />
+                        <path d="M45 24L27 14v20" fill="#ffffff" />
+                      </svg>
+                    </div>
+                  </div>
+                  <div className="mt-1.5 text-center text-xs font-medium text-[#e2d9f3] group-hover:text-[#fde047] transition-colors">
+                    Геймплей на YouTube
+                  </div>
+                </a>
+
+                <a
+                  href={GAMEPLAY_YOUTUBE_URL}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  data-testid="title-youtube-mobile-pill"
+                  className="sm:hidden inline-flex items-center gap-2 px-3 py-1.5 rounded-full border border-[#c8a252]/45 bg-[#0c0a14]/88 backdrop-blur-md text-xs font-medium text-[#e2d9f3]"
+                >
+                  <svg viewBox="0 0 68 48" className="w-5 h-3.5 shrink-0" aria-hidden="true">
+                    <path
+                      d="M66.52 7.74c-.78-2.93-2.49-5.41-5.42-6.19C55.79.13 34 0 34 0S12.21.13 6.9 1.55C3.97 2.33 2.27 4.81 1.48 7.74.06 13.05 0 24 0 24s.06 10.95 1.48 16.26c.78 2.93 2.49 5.41 5.42 6.19C12.21 47.87 34 48 34 48s21.79-.13 27.1-1.55c2.93-.78 4.64-3.26 5.42-6.19C67.94 34.95 68 24 68 24s-.06-10.95-1.48-16.26z"
+                      fill="#dc2626"
+                    />
+                    <path d="M45 24L27 14v20" fill="#ffffff" />
+                  </svg>
+                  <span>Геймплей на YouTube</span>
+                </a>
+              </div>
+
+              {/* VERY BOTTOM CENTER EDGE: Tiny Low-Opacity Dev/Test Strip */}
+              <div
+                data-testid="title-dev-test-bar"
+                className="self-center sm:fixed sm:bottom-3 sm:left-1/2 sm:-translate-x-1/2 sm:z-30 text-[10px] text-[#94a3b8] opacity-40 hover:opacity-95 focus-within:opacity-95 transition-opacity bg-[#0b0912]/70 px-3 py-1 rounded-full border border-[#2a233d]/60 flex items-center gap-2 pointer-events-auto whitespace-nowrap"
+              >
+                <span>Тест:</span>
+                <button
+                  type="button"
+                  data-testid="unlock-all-test-btn"
+                  onClick={() => {
+                    setUnlockedStageD1(5);
+                    setUnlockedStageD2(5);
+                    setHighestUnlockedDifficulty(2);
+                    showToast(
+                      '🔓 Открыты все 5 уровней Лабиринта и Сложность II «Кошмар» (Diablo)!'
+                    );
+                  }}
+                  className="hover:text-[#fde047] transition-colors cursor-pointer"
+                >
+                  Открыть всё
+                </button>
+                <span aria-hidden="true" className="opacity-50">|</span>
+                <button
+                  type="button"
+                  data-testid="start-labyrinth-stage4"
+                  onClick={() => handleStartGameWithMode('labyrinth', labyrinthMultiplayerMode, 4)}
+                  className="hover:text-[#fde047] transition-colors cursor-pointer"
+                >
+                  Ур.4
+                </button>
+                <span aria-hidden="true" className="opacity-50">|</span>
+                <button
+                  type="button"
+                  data-testid="start-labyrinth-stage5"
+                  onClick={() => handleStartGameWithMode('labyrinth', labyrinthMultiplayerMode, 5)}
+                  className="hover:text-[#fde047] transition-colors cursor-pointer"
+                >
+                  Ур.5
+                </button>
+                <span aria-hidden="true" className="opacity-50">|</span>
+                <button
+                  type="button"
+                  data-testid="start-arena-test-btn"
+                  onClick={() => handleStartGameWithMode('arena')}
+                  className="hover:text-[#fde047] transition-colors cursor-pointer"
+                >
+                  Арена
                 </button>
               </div>
             </div>
 
-            {/* DIABLO DIFFICULTY & UNLOCKED STAGES (1..5) SELECTOR */}
-            <div
-              data-testid="title-difficulty-stage-panel"
-              className="p-3.5 rounded-xl border border-[#3b3154] bg-[#120f1d]/95 space-y-2.5 shadow-xl"
-            >
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="text-xs font-bold uppercase tracking-wider text-[#e2d9f3]">
-                  ⚔️ Сложность (как в Diablo):
-                </span>
-                <div className="flex flex-wrap items-center gap-2">
-                  <button
-                    type="button"
-                    data-testid="select-difficulty-1"
-                    onClick={() => handleSelectDifficultyTier(1)}
-                    className={`px-3 py-1 rounded-lg border text-xs font-bold cursor-pointer transition-colors ${
-                      selectedDifficulty === 1
-                        ? 'bg-[#1e293b] border-[#38bdf8] text-[#bae6fd]'
-                        : 'bg-[#161321] border-[#3b3154] text-[#94a3b8] hover:text-white'
-                    }`}
-                  >
-                    I · Обычная
-                  </button>
-                  <button
-                    type="button"
-                    data-testid="select-difficulty-2"
-                    onClick={() => handleSelectDifficultyTier(2)}
-                    className={`px-3 py-1 rounded-lg border text-xs font-bold cursor-pointer transition-colors ${
-                      selectedDifficulty === 2
-                        ? 'bg-[#451a1c] border-[#ef4444] text-[#fecaca] shadow-md'
-                        : highestUnlockedDifficulty >= 2
-                        ? 'bg-[#261319] border-[#991b1b] text-[#fca5a5] hover:bg-[#381821]'
-                        : 'bg-[#161321] border-[#2e2640] text-[#64748b] cursor-pointer'
-                    }`}
-                  >
-                    {highestUnlockedDifficulty >= 2
-                      ? '🔥 II · Кошмар (Diablo)'
-                      : '🔒 II · Кошмар (Убейте Босса-Червя 5 ур.)'}
-                  </button>
-                  <button
-                    type="button"
-                    data-testid="unlock-all-test-btn"
-                    onClick={() => {
-                      setUnlockedStageD1(5);
-                      setUnlockedStageD2(5);
-                      setHighestUnlockedDifficulty(2);
-                      showToast(
-                        '🔓 Открыты все 5 уровней Лабиринта и Сложность II «Кошмар» (Diablo)!'
-                      );
-                    }}
-                    className="px-2.5 py-1 rounded-lg bg-[#231e36] hover:bg-[#312a4a] border border-[#f59e0b] text-[11px] font-bold text-[#fde047] cursor-pointer"
-                  >
-                    🔓 Открыть Ур. 1–5 + Кошмар II (Тест)
-                  </button>
-                </div>
+            {toastMessage && (
+              <div
+                data-testid="title-toast-banner"
+                className="fixed top-5 left-1/2 -translate-x-1/2 z-50 pointer-events-none px-4 py-2 rounded-xl border border-[#f3c65f]/70 bg-[#0e0c18]/95 backdrop-blur-md text-xs sm:text-sm font-semibold text-[#fef08a] shadow-2xl max-w-[90vw] text-center"
+              >
+                {toastMessage}
               </div>
-
-              {selectedDifficulty === 2 && (
-                <div className="text-[11px] text-[#fca5a5] bg-[#291016] border border-[#7f1d1d] rounded-lg px-2.5 py-1.5">
-                  🔥 <strong>Сложность II (Кошмар):</strong> Мобы уже на 1-м уровне сильнее и живучее 5-го уровня Обычной сложности, быстрее двигаются (+28%..+48%) и стремительнее кидают снаряды (+35%..+55%)!
-                </div>
-              )}
-
-              {/* Direct Stage Launch Buttons (1..5) */}
-              <div className="space-y-1.5">
-                <div className="flex items-center justify-between text-[11px] text-[#cbd5e1]">
-                  <span>
-                    🏰 Вход на открытый Уровень Лабиринта (пройдите уровень, чтобы открыть следующий):
-                  </span>
-                  <span className="font-mono-num text-[#fde047] font-bold">
-                    Открыто:{' '}
-                    {getUnlockedStageForDifficulty(
-                      { unlockedStageD1, unlockedStageD2 },
-                      selectedDifficulty
-                    )}
-                    /5
-                  </span>
-                </div>
-                <div className="grid grid-cols-6 gap-2">
-                  {([0, 1, 2, 3, 4, 5] as const).map((stageNum) => {
-                    const maxUnlocked = getUnlockedStageForDifficulty(
-                      { unlockedStageD1, unlockedStageD2 },
-                      selectedDifficulty
-                    );
-                    const isStageUnlocked = stageNum === 0 || stageNum <= maxUnlocked;
-                    return (
-                      <button
-                        key={stageNum}
-                        type="button"
-                        data-testid={`start-stage-${stageNum}`}
-                        onClick={() => {
-                          if (!isStageUnlocked) {
-                            showToast(
-                              `🔒 Уровень ${stageNum} ещё закрыт! Сначала пройдите Уровень ${
-                                stageNum - 1
-                              } через портал Босса (или нажмите «Открыть Ур. 1–5 (Тест)»).`
-                            );
-                            return;
-                          }
-                          handleStartGameWithMode(
-                            'labyrinth',
-                            labyrinthMultiplayerMode,
-                            stageNum
-                          );
-                        }}
-                        className={`py-2 px-1.5 rounded-lg border text-xs font-bold font-mono-num transition-all cursor-pointer ${
-                          stageNum === 0
-                            ? 'bg-[#132a1f] hover:bg-[#1a3a2b] border-[#22c55e] text-[#bbf7d0]'
-                            : isStageUnlocked
-                            ? selectedDifficulty === 2
-                              ? 'bg-[#3b151c] hover:bg-[#521b25] border-[#ef4444] text-[#fecaca]'
-                              : 'bg-[#1b2436] hover:bg-[#24324a] border-[#38bdf8] text-[#bae6fd]'
-                            : 'bg-[#14111d] border-[#2a233d] text-[#64748b] opacity-75'
-                        }`}
-                      >
-                        {stageNum === 0
-                          ? '🎓 Уровень 0'
-                          : isStageUnlocked
-                          ? `▶ Уровень ${stageNum}`
-                          : `🔒 Ур. ${stageNum}`}
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-            </div>
-
-            <div className="flex flex-wrap items-center gap-2.5 pt-1">
-              <button
-                type="button"
-                data-start="true"
-                data-testid="start-labyrinth-shared"
-                onClick={() => handleStartGameWithMode('labyrinth', 'shared', 1)}
-                className="px-4 py-3 text-xs md:text-sm font-bold tracking-wider uppercase bg-[#f59e0b] hover:bg-[#fbbf24] text-[#09080d] rounded-lg shadow-lg transition-transform active:scale-95 cursor-pointer whitespace-nowrap shrink-0"
-              >
-                🤝 Совместный Лабиринт (Этап 1) [Enter]
-              </button>
-
-              <button
-                type="button"
-                data-testid="start-labyrinth-parallel"
-                onClick={() => handleStartGameWithMode('labyrinth', 'parallel', 1)}
-                className="px-3.5 py-3 text-xs font-bold text-[#e9d5ff] bg-[#1f1633] hover:bg-[#2d1f4a] border border-[#a855f7] rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0"
-              >
-                🌀 Свои миры + PvP
-              </button>
-
-              <button
-                type="button"
-                data-testid="start-labyrinth-stage4"
-                onClick={() => handleStartGameWithMode('labyrinth', labyrinthMultiplayerMode, 4)}
-                className="px-3.5 py-3 text-xs font-extrabold text-[#fef08a] bg-[#7c2d12] hover:bg-[#9a3412] border-2 border-[#f97316] rounded-lg shadow-lg transition-transform active:scale-95 cursor-pointer whitespace-nowrap shrink-0"
-              >
-                🔥 Сразу на 4 Уровень (Тест)
-              </button>
-
-              <button
-                type="button"
-                data-testid="start-labyrinth-stage5"
-                onClick={() => handleStartGameWithMode('labyrinth', labyrinthMultiplayerMode, 5)}
-                className="px-3.5 py-3 text-xs font-extrabold text-[#bae6fd] bg-[#0c4a6e] hover:bg-[#075985] border-2 border-[#38bdf8] rounded-lg shadow-lg transition-transform active:scale-95 cursor-pointer whitespace-nowrap shrink-0"
-              >
-                🏛️ Сразу на 5 Уровень (Тест)
-              </button>
-
-              <button
-                type="button"
-                onClick={() => handleStartGameWithMode('arena')}
-                className="px-3.5 py-3 text-xs font-bold text-[#fde047] bg-[#1e182d] hover:bg-[#2c2342] border border-[#f59e0b] rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0"
-              >
-                Полигон / PvP Арена
-              </button>
-            </div>
+            )}
           </div>
-
-          <div className="text-xs text-[#cbd5e1] tracking-wide font-mono-num pt-2">
-            WASD Движение · Мышь Осмотр · ПКМ Рисовать
-            {controlScheme === 'alt_aim'
-              ? ` (+${altAimOpts.modifierKey === 'alt' ? 'Alt' : 'Shift'} прицел)`
-              : ''}{' '}
-            · [{formatKeyCodeLabel(keybinds.voice)}] Микрофон · [
-            {formatKeyCodeLabel(keybinds.radar)}] Радар · [Esc /{' '}
-            {formatKeyCodeLabel(keybinds.pause)}] Настройки
-          </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* =====================================================================
           2. PLAYING HUD OVERLAY (Clean, Decluttered Combat Interface with 5-State [H] Toggle)
@@ -5941,11 +6038,7 @@ export default function App() {
                 <div className="flex items-center justify-between border-b border-[#2a233d] pb-2 gap-2 flex-wrap">
                   <div className="flex items-center gap-2">
                     <span className="text-sm font-bold text-[#fde047] font-display">
-                      ⌨️ Управление (
-                      {controlScheme === 'alt_aim'
-                        ? '🎯 Alt-Aim (Основное)'
-                        : '⚡ Лёгкое (Обзор мышью)'}
-                      )
+                      ⌨️ Управление (💻 Компьютер)
                     </span>
                   </div>
                   <div className="flex items-center gap-1.5 pointer-events-auto">
@@ -6008,7 +6101,7 @@ export default function App() {
                     <span className="text-[#94a3b8]">Магический рывок (уворот):</span>
                     <strong className="text-[#38bdf8]">
                       [{formatKeyCodeLabel(keybinds.dash)}] (4м · неуязвимость 0.2с · КД{' '}
-                      {DASH_COOLDOWN_SEC}с)
+                      {selectedDifficulty === 0 ? KIDS_DASH_COOLDOWN_SEC : DASH_COOLDOWN_SEC}с)
                     </strong>
                   </div>
                   <div className="flex items-center justify-between py-0.5">
@@ -6217,7 +6310,11 @@ export default function App() {
                       const sp = SPELLS[spId];
                       const isSelected = selectedSpellId === spId;
                       const cd = hud.spellCooldowns?.[spId] || 0;
-                      const maxCd = getSpellCooldownForLevel(spId, spellLevels[spId] || 1);
+                      const maxCd = getSpellCooldownForLevel(
+                        spId,
+                        spellLevels[spId] || 1,
+                        selectedDifficulty
+                      );
                       const onCooldown = cd > 0.05;
                       const gesturePts = getActiveSpellGestureInfo(spId, hud.aimSurfaceTarget)
                         .templatePoints.map((p) => `${Math.round(p.x * 36)},${Math.round(p.y * 36)}`)
@@ -6386,6 +6483,7 @@ export default function App() {
                 spellOrder={SPELL_ORDER}
                 isMobileTouch={controlScheme === 'mobile'}
                 keybinds={keybinds}
+                difficultyTier={selectedDifficulty}
               />
             )}
           </div>
@@ -6714,49 +6812,34 @@ export default function App() {
                     data-testid="pause-control-scheme-settings"
                     className="space-y-2.5 text-left"
                   >
-                    {/* Control Scheme Buttons (Alt-Aim, Light/Alternative, Mobile — Classic removed) */}
+                    {/* Control Scheme Buttons: PC (Alt-Aim) & Android / Phone (Touch) */}
                     <div className="p-2.5 rounded-xl bg-[#1b1729] border border-[#2a233d] grid grid-cols-1 gap-1.5">
                       <button
                         type="button"
                         data-testid="control-scheme-alt-aim-btn"
                         onClick={() => handleSelectControlScheme('alt_aim')}
-                        className={`py-2 px-3 rounded-lg border text-xs font-bold transition-colors cursor-pointer text-left flex items-center justify-between ${
+                        className={`py-2.5 px-3 rounded-lg border text-xs font-bold transition-colors cursor-pointer text-left flex items-center justify-between ${
                           controlScheme === 'alt_aim'
                             ? 'bg-[#132a1f] border-[#22c55e] text-[#bbf7d0]'
                             : 'bg-[#12101b] border-[#2a233d] text-[#94a3b8] hover:text-white'
                         }`}
                       >
-                        <span>🎯 ПК · Alt-Aim (Основное)</span>
+                        <span>💻 Компьютер (Мышь + Клавиатура)</span>
                         {controlScheme === 'alt_aim' && (
                           <span className="text-[10px] text-[#4ade80]">АКТИВНО</span>
                         )}
                       </button>
                       <button
                         type="button"
-                        data-testid="control-scheme-alternative-btn"
-                        onClick={() => handleSelectControlScheme('alternative')}
-                        className={`py-2 px-3 rounded-lg border text-xs font-bold transition-colors cursor-pointer text-left flex items-center justify-between ${
-                          controlScheme === 'alternative'
-                            ? 'bg-[#2a1f10] border-[#f59e0b] text-[#fde047]'
-                            : 'bg-[#12101b] border-[#2a233d] text-[#94a3b8] hover:text-white'
-                        }`}
-                      >
-                        <span>⚡ ПК · Лёгкое</span>
-                        {controlScheme === 'alternative' && (
-                          <span className="text-[10px] text-[#fde047]">АКТИВНО</span>
-                        )}
-                      </button>
-                      <button
-                        type="button"
                         data-testid="control-scheme-mobile-btn"
                         onClick={() => handleSelectControlScheme('mobile')}
-                        className={`py-2 px-3 rounded-lg border text-xs font-bold transition-colors cursor-pointer text-left flex items-center justify-between ${
+                        className={`py-2.5 px-3 rounded-lg border text-xs font-bold transition-colors cursor-pointer text-left flex items-center justify-between ${
                           controlScheme === 'mobile'
                             ? 'bg-[#132638] border-[#38bdf8] text-[#bae6fd]'
                             : 'bg-[#12101b] border-[#2a233d] text-[#94a3b8] hover:text-white'
                         }`}
                       >
-                        <span>📱 Телефон / Сенсор</span>
+                        <span>📱 Андроид / Телефон (Сенсор)</span>
                         {controlScheme === 'mobile' && (
                           <span className="text-[10px] text-[#38bdf8]">АКТИВНО</span>
                         )}
@@ -7016,11 +7099,19 @@ export default function App() {
                 : 'Магический Щит Пробит'}
             </h2>
 
-            {endStats?.victory && (
-              <div className="p-3 rounded-lg bg-[#291016] border border-[#ef4444] text-xs text-[#fecaca]">
-                🔥 <strong>Открыта Сложность II: «КОШМАР» (Diablo Nightmare)!</strong> Теперь на вашем аккаунте доступна повышенная сложность, где все мобы сильнее 5-го уровня, быстрее бегают и стремительнее метают снаряды!
-              </div>
-            )}
+            {endStats?.victory &&
+              (selectedDifficulty === 0 ? (
+                <div
+                  data-testid="victory-kids-note"
+                  className="p-3 rounded-lg bg-[#0d241b] border border-[#22c55e] text-xs text-[#bbf7d0]"
+                >
+                  🎉 <strong>Победа в Детском режиме!</strong> Пройдите Обычную сложность, чтобы открыть Кошмар II.
+                </div>
+              ) : (
+                <div className="p-3 rounded-lg bg-[#291016] border border-[#ef4444] text-xs text-[#fecaca]">
+                  🔥 <strong>Открыта Сложность II: «КОШМАР» (Diablo Nightmare)!</strong> Теперь на вашем аккаунте доступна повышенная сложность, где все мобы сильнее 5-го уровня, быстрее бегают и стремительнее метают снаряды!
+                </div>
+              ))}
 
             <div className="grid grid-cols-3 gap-3 text-center font-mono-num">
               <div className="p-3 rounded-lg bg-[#1b1729] border border-[#2a233d]">
@@ -7048,18 +7139,21 @@ export default function App() {
             <div className="flex flex-col gap-2.5">
               {endStats?.victory ? (
                 <>
-                  <button
-                    type="button"
-                    data-testid="victory-start-nightmare-btn"
-                    onClick={() => {
-                      setSelectedDifficulty(2);
-                      worldRef.current?.setDifficultyTier(2);
-                      handleStartGameWithMode('labyrinth', labyrinthMultiplayerMode, 1);
-                    }}
-                    className="w-full py-3.5 text-sm font-bold uppercase tracking-wider bg-[#dc2626] hover:bg-[#ef4444] text-white rounded-lg transition-colors cursor-pointer shadow-lg"
-                  >
-                    🔥 Начать Сложность II: Кошмар (Этап 1)
-                  </button>
+                  {highestUnlockedDifficulty >= 2 && selectedDifficulty !== 0 && (
+                    <button
+                      type="button"
+                      data-testid="victory-start-nightmare-btn"
+                      onClick={() => {
+                        stateRef.current.selectedDifficulty = 2;
+                        setSelectedDifficulty(2);
+                        worldRef.current?.setDifficultyTier(2);
+                        handleStartGameWithMode('labyrinth', labyrinthMultiplayerMode, 1);
+                      }}
+                      className="w-full py-3.5 text-sm font-bold uppercase tracking-wider bg-[#dc2626] hover:bg-[#ef4444] text-white rounded-lg transition-colors cursor-pointer shadow-lg"
+                    >
+                      🔥 Начать Сложность II: Кошмар (Этап 1)
+                    </button>
+                  )}
                   <button
                     type="button"
                     data-start="true"
@@ -7086,7 +7180,9 @@ export default function App() {
                         : '📍 Воскреснуть в начале карты (40% ОЗ/МП)'}
                     </span>
                     <span className="text-[11px] font-medium text-[#dcfce7]/95">
-                      −30% скорости на 2 мин (сон снимает за 30с)
+                      {selectedDifficulty === 0
+                        ? '(без дебаффа)'
+                        : '−30% скорости на 2 мин (сон снимает за 30с)'}
                     </span>
                   </button>
                   <button
@@ -7360,6 +7456,160 @@ export default function App() {
                   );
                 })}
               </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* COMPACT CO-OP MODAL (Create Room, 2-Digit Join, Status, Mode Toggle, Launch) */}
+      {coopModalOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Игра с другом"
+          data-testid="title-coop-modal"
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 pointer-events-auto"
+          style={{ backgroundColor: 'rgba(9, 8, 13, 0.84)' }}
+        >
+          <div className="w-full max-w-md rounded-2xl border border-[#c8a252]/50 bg-[#0e0c18]/95 backdrop-blur-md p-5 space-y-4 shadow-2xl text-[#e2d9f3]">
+            <div className="flex items-center justify-between border-b border-[#2a233d] pb-3">
+              <h2 className="text-base font-bold text-[#fde047] flex items-center gap-2">
+                <span aria-hidden="true">🤝</span>
+                <span>Игра с другом</span>
+              </h2>
+              <button
+                type="button"
+                data-testid="close-coop-modal-btn"
+                onClick={() => setCoopModalOpen(false)}
+                className="px-2.5 py-1 rounded-lg bg-[#1d182d] hover:bg-[#2b2442] text-xs font-bold text-[#e2d9f3] cursor-pointer"
+              >
+                Закрыть ✕
+              </button>
+            </div>
+
+            {pvpRoom && (
+              <div
+                data-testid="title-room-status"
+                className="px-3.5 py-2.5 rounded-xl border border-[#22c55e]/60 bg-[#0d241b] flex items-center justify-between text-sm font-bold font-mono-num text-[#6ee7b7]"
+              >
+                <span>Код: {pvpRoom}</span>
+                <span>Игроков: {remotePlayers.length + 1}</span>
+              </div>
+            )}
+
+            <div className="space-y-2.5">
+              <button
+                type="button"
+                data-testid="title-create-room-btn"
+                onClick={() => {
+                  const code = generateTwoDigitRoomCode();
+                  setPvpRoom(code);
+                  connectMultiplayerRoom(code, pvpPlayerName);
+                }}
+                className="w-full py-2.5 px-4 rounded-xl bg-[#15803d] hover:bg-[#16a34a] text-white text-sm font-bold transition-colors cursor-pointer"
+              >
+                Создать комнату
+              </button>
+
+              <div className="flex items-center gap-2">
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  value={roomInputCode}
+                  onChange={(e) =>
+                    setRoomInputCode(e.target.value.replace(/\D/g, '').slice(0, 2))
+                  }
+                  placeholder="Код (2 цифры, напр. 42)"
+                  maxLength={2}
+                  aria-label="Код комнаты (2 цифры)"
+                  data-testid="title-room-code-input"
+                  className="flex-1 px-3 py-2 rounded-xl bg-[#090d0b] border border-[#3b3154] text-sm font-bold text-white font-mono-num focus:outline-none focus:border-[#f3c65f]"
+                />
+                <button
+                  type="button"
+                  data-testid="title-join-room-btn"
+                  onClick={() => {
+                    const parsed = parseTwoDigitRoomCode(roomInputCode);
+                    if (!parsed) {
+                      showToast('Введите 2 цифры кода комнаты (10–99)');
+                      return;
+                    }
+                    setPvpRoom(parsed);
+                    connectMultiplayerRoom(parsed, pvpPlayerName);
+                  }}
+                  className="px-4 py-2 rounded-xl bg-[#1e293b] hover:bg-[#334155] border border-[#38bdf8] text-[#bae6fd] text-sm font-bold cursor-pointer shrink-0"
+                >
+                  Войти
+                </button>
+              </div>
+            </div>
+
+            <div className="space-y-1.5">
+              <div className="text-xs font-semibold text-[#a39bb5]">Режим совместной игры</div>
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  data-testid="coop-mode-shared-btn"
+                  aria-pressed={labyrinthMultiplayerMode === 'shared'}
+                  onClick={() => {
+                    setLabyrinthMultiplayerMode('shared');
+                    worldRef.current?.setLabyrinthMultiplayerMode('shared');
+                  }}
+                  className={`py-2 px-3 rounded-xl border text-xs font-bold transition-colors cursor-pointer ${
+                    labyrinthMultiplayerMode === 'shared'
+                      ? 'bg-[#122d22] border-[#34d399] text-[#a7f3d0]'
+                      : 'bg-[#141122] border-[#3b3154] text-[#94a3b8] hover:text-white'
+                  }`}
+                >
+                  🤝 Общие враги
+                </button>
+                <button
+                  type="button"
+                  data-testid="coop-mode-parallel-btn"
+                  aria-pressed={labyrinthMultiplayerMode === 'parallel'}
+                  onClick={() => {
+                    setLabyrinthMultiplayerMode('parallel');
+                    worldRef.current?.setLabyrinthMultiplayerMode('parallel');
+                  }}
+                  className={`py-2 px-3 rounded-xl border text-xs font-bold transition-colors cursor-pointer ${
+                    labyrinthMultiplayerMode === 'parallel'
+                      ? 'bg-[#281b42] border-[#a855f7] text-[#e9d5ff]'
+                      : 'bg-[#141122] border-[#3b3154] text-[#94a3b8] hover:text-white'
+                  }`}
+                >
+                  🌀 Свои миры
+                </button>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              data-testid="title-launch-room-btn"
+              onClick={() => {
+                const launchStage: LabyrinthStageId =
+                  selectedStartStage === 0 ? 1 : selectedStartStage;
+                roomSessionRef.current?.sendStartGame(launchStage);
+                setCoopModalOpen(false);
+                handleStartGameWithMode('labyrinth', labyrinthMultiplayerMode, launchStage);
+              }}
+              className="w-full py-3 px-4 rounded-xl border border-[#f3c65f] bg-gradient-to-b from-[#6e4c17] to-[#3a2508] hover:from-[#855c1d] hover:to-[#4c320d] text-[#fef08a] text-sm font-extrabold tracking-wide uppercase cursor-pointer"
+            >
+              ▶ Запустить кооператив (Ур. {selectedStartStage === 0 ? 1 : selectedStartStage})
+            </button>
+
+            <div className="pt-2 border-t border-[#2a233d]">
+              <button
+                type="button"
+                data-testid="coop-start-arena-btn"
+                onClick={() => {
+                  setCoopModalOpen(false);
+                  handleStartGameWithMode('arena');
+                }}
+                className="w-full py-2.5 px-4 rounded-xl border border-[#c8a252]/55 bg-[#171324] hover:bg-[#231c38] hover:border-[#f3c65f] text-[#fde047] text-xs sm:text-sm font-bold transition-colors cursor-pointer flex items-center justify-center gap-2"
+              >
+                <span aria-hidden="true">⚔️</span>
+                <span>Полигон / PvP Арена</span>
+              </button>
             </div>
           </div>
         </div>
