@@ -2,7 +2,9 @@ import React, { memo, useEffect, useMemo, useRef, useState, useCallback } from '
 import {
   advanceQuestProgress,
   AimSurfaceTarget,
+  BED_WOOD_COST,
   CAMPFIRE_WOOD_COST,
+  DASH_COOLDOWN_SEC,
   CampfireRecipeId,
   CookedBatFoodItem,
   CookedBearFoodItem,
@@ -581,7 +583,20 @@ export default function App() {
     try {
       const raw = localStorage.getItem(KEYBINDS_STORAGE_KEY);
       if (raw) {
-        return sanitizeKeybinds(JSON.parse(raw), DEFAULT_KEYBINDS_WIN);
+        const parsedRaw = JSON.parse(raw) as Record<string, unknown>;
+        const sanitized = sanitizeKeybinds(parsedRaw, DEFAULT_KEYBINDS_WIN);
+        const needsMigration =
+          'eatFood' in parsedRaw ||
+          !parsedRaw.interact ||
+          !parsedRaw.buildMenu ||
+          !parsedRaw.buildBed ||
+          !parsedRaw.toggleHud ||
+          !parsedRaw.controlsHelp ||
+          parsedRaw.buildBed === parsedRaw.radar;
+        if (needsMigration) {
+          localStorage.setItem(KEYBINDS_STORAGE_KEY, JSON.stringify(sanitized));
+        }
+        return sanitized;
       }
     } catch {
       // Ignore storage errors
@@ -756,12 +771,29 @@ export default function App() {
     activeElementalAlly: null,
     activeArcaneSword: null,
     playerFearTimeLeft: 0,
+    respawnWeaknessTimeLeft: 0,
+    dashCooldown: 0,
+    healFeedback: null,
+    hasBed: false,
+    hasCampfire: false,
+    isSleepingOnBed: false,
+    downedState: null,
+    reviveProgress: null,
     spellCooldowns: INITIAL_COOLDOWNS,
     lastCastBanner: null,
     radar: null,
   });
 
   const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const [lastDrawnCastInfo, setLastDrawnCastInfo] = useState<{
+    spellName: string;
+    color: string;
+    accuracy: number;
+    valueLabel: string;
+    id: number;
+  } | null>(null);
+  const lastDrawnCastTimerRef = useRef<number | null>(null);
+  const lastDrawnCastSeqRef = useRef(0);
 
   // End-of-run frozen snapshot for Victory / Game Over modal
   const [endStats, setEndStats] = useState<{
@@ -811,7 +843,13 @@ export default function App() {
       setIsNarrowViewport(window.innerWidth < 768);
     };
     window.addEventListener('resize', onResize);
-    return () => window.removeEventListener('resize', onResize);
+    return () => {
+      window.removeEventListener('resize', onResize);
+      if (lastDrawnCastTimerRef.current !== null) {
+        window.clearTimeout(lastDrawnCastTimerRef.current);
+        lastDrawnCastTimerRef.current = null;
+      }
+    };
   }, []);
 
   useEffect(() => {
@@ -943,6 +981,7 @@ export default function App() {
   const persistKeybinds = useCallback((next: KeybindMap) => {
     stateRef.current.keybinds = next;
     setKeybinds(next);
+    worldRef.current?.setInteractKeyCode(next.interact);
     try {
       localStorage.setItem(KEYBINDS_STORAGE_KEY, JSON.stringify(next));
     } catch {
@@ -958,7 +997,7 @@ export default function App() {
       persistKeybinds(next);
       showToast(
         preset === 'mac'
-          ? '🍎 Применён пресет клавиш macOS (Меч: [Q], Лечение: [7], Пауза: [P])'
+          ? '🍎 Применён пресет клавиш macOS (Меч: [8], Лечение: [7], Пауза: [P])'
           : '🪟 Применён стандартный пресет клавиш Windows'
       );
     },
@@ -1710,6 +1749,29 @@ export default function App() {
             castEvents.push({ type: 'cast_perfect_drawn', amount: 1 });
           }
         }
+        if (opts.castMode === 'drawn' || opts.castMode === 'voice_and_drawn') {
+          const valueLabel =
+            opts.spellId === 'vera_verto'
+              ? `+${calc.healAmount} ОЗ`
+              : opts.spellId === 'cooldown_reset'
+                ? `-${calc.cooldownReductionPercent}% КД`
+                : `${calc.finalDamage} ур.`;
+          if (lastDrawnCastTimerRef.current !== null) {
+            window.clearTimeout(lastDrawnCastTimerRef.current);
+          }
+          lastDrawnCastSeqRef.current += 1;
+          setLastDrawnCastInfo({
+            spellName: spell.shortWord,
+            color: spell.color,
+            accuracy: Math.round(opts.gestureAccuracy),
+            valueLabel,
+            id: lastDrawnCastSeqRef.current,
+          });
+          lastDrawnCastTimerRef.current = window.setTimeout(() => {
+            setLastDrawnCastInfo(null);
+            lastDrawnCastTimerRef.current = null;
+          }, 3000);
+        }
 
         if (opts.spellId === 'incendio') castEvents.push({ type: 'cast_incendio', amount: 1 });
         else if (opts.spellId === 'glacius') castEvents.push({ type: 'cast_glacius', amount: 1 });
@@ -1960,6 +2022,12 @@ export default function App() {
             showToast(`💚 ${data.healerName || 'Союзник'} исцелил вас (+${data.healAmount} ОЗ)!`);
           }
         },
+        onPlayerRevived: (data) => {
+          if (data.targetId === stateRef.current.selfPlayerId && worldRef.current) {
+            worldRef.current.applyRemoteReviveFromAlly(data.reviverName);
+            showToast(`💚 ${data.reviverName || 'Союзник'} поднял вас в бой (40% ОЗ/МП)!`);
+          }
+        },
         onDuelReset: () => {
           if (worldRef.current) {
             worldRef.current.hp = worldRef.current.maxHp;
@@ -2073,6 +2141,34 @@ export default function App() {
           showToast(`🧰 Взято из «${chestSpec.label}»: ресурсы добавлены в сумку!`);
         }
       },
+      onEliteArtifactDrop: (artifactId, enemyName) => {
+        const foundArt = ARTIFACT_CATALOG[artifactId];
+        if (!foundArt) return;
+        const prevOwned = stateRef.current.ownedArtifacts;
+        const collected = collectChestArtifact(foundArt.id, prevOwned);
+        setOwnedArtifacts(collected.updatedOwned);
+        setEquippedArtifacts((prev) => {
+          const currentInSlot = prev[foundArt.slot];
+          const shouldAutoEquip =
+            !currentInSlot || ARTIFACT_CATALOG[currentInSlot].tier < foundArt.tier;
+          if (shouldAutoEquip) {
+            const nextEq = { ...prev, [foundArt.slot]: foundArt.id };
+            engine.setEquippedArtifacts(nextEq);
+            return nextEq;
+          }
+          return prev;
+        });
+        audioEngine.playVictoryFanfare();
+        if (collected.isDuplicate) {
+          showToast(
+            `👑 Трофей с ${enemyName}: «${foundArt.name}» (в наличии ×${collected.newCount} — дубликат можно разобрать!)`
+          );
+        } else {
+          showToast(
+            `👑 Трофей с ${enemyName}: Артефакт «${foundArt.name}» (Ур. ${foundArt.tier})!`
+          );
+        }
+      },
       onGameOver: (victory, stats) => {
         setEndStats({
           victory,
@@ -2113,6 +2209,14 @@ export default function App() {
         );
         showToast(`💚 Вы исцелили союзника (+${healAmount} ОЗ)!`);
       },
+      onMultiplayerRevive: (targetId) => {
+        roomSessionRef.current?.sendPlayerRevive(targetId, stateRef.current.pvpPlayerName);
+        showToast('💚 Союзник поднят в бой! (-15 МП, Лечение на перезарядке)');
+      },
+      onReviveBlockedToast: (msg) => {
+        showToast(`⚠️ ${msg}`);
+      },
+      getSpellLevel: (spellId) => stateRef.current.spellLevels[spellId] || 1,
       onMultiplayerEnemyHit: (payload) => {
         roomSessionRef.current?.sendEnemyHit(payload);
       },
@@ -2159,6 +2263,7 @@ export default function App() {
     worldRef.current = engine;
     engine.setLabyrinthMultiplayerMode(initialLabyrinthMpMode);
     engine.setControlScheme(stateRef.current.controlScheme);
+    engine.setInteractKeyCode(stateRef.current.keybinds.interact);
     engine.setRadarEnabled(true);
     (window as unknown as { __voxWorld?: ArcaneWorldEngine }).__voxWorld = engine;
 
@@ -2432,6 +2537,54 @@ export default function App() {
     [lockEscapeKeyForFullscreen]
   );
 
+  const handleRespawnCheckpoint = useCallback(() => {
+    if (document.activeElement instanceof HTMLElement) {
+      document.activeElement.blur();
+    }
+    document.body.dataset.state = 'playing';
+    setGrimoireOpen(false);
+    setEndStats(null);
+    setHudHideStep(0);
+    setShowControlsHelp(stateRef.current.mapMode === 'labyrinth');
+    setGameState('playing');
+    if (worldRef.current) {
+      const res = worldRef.current.respawnInPlaceWithoutReset();
+      if (
+        stateRef.current.mapMode === 'labyrinth' &&
+        stateRef.current.labyrinthMultiplayerMode === 'shared'
+      ) {
+        roomSessionRef.current?.sendPlayerRespawn(Math.max(1, Math.round(worldRef.current.hp)));
+      }
+      showToast(
+        `✨ Вы воскресли ${res.locationLabel} (${res.percentRestored}% ОЗ/МП)! Слабость: −30% скорости на 2 мин (сон на кровати снимет за 30с).`
+      );
+    }
+  }, [showToast]);
+
+  const handleFullStageRestart = useCallback(() => {
+    if (document.activeElement instanceof HTMLElement) {
+      document.activeElement.blur();
+    }
+    document.body.dataset.state = 'playing';
+    setGrimoireOpen(false);
+    setEndStats(null);
+    setHudHideStep(0);
+    setShowControlsHelp(stateRef.current.mapMode === 'labyrinth');
+    setGameState('playing');
+    if (worldRef.current) {
+      const stageToReset =
+        stateRef.current.mapMode === 'labyrinth' ? worldRef.current.labyrinthStage : 1;
+      worldRef.current.resetRun(stateRef.current.mapMode, stageToReset);
+      if (
+        stateRef.current.mapMode === 'labyrinth' &&
+        stateRef.current.labyrinthMultiplayerMode === 'shared'
+      ) {
+        roomSessionRef.current?.sendPlayerRespawn(worldRef.current.maxHp);
+      }
+      showToast('🔄 Карта начата сначала (100% ОЗ/МП)!');
+    }
+  }, [showToast]);
+
   const handleRestartGame = useCallback(() => {
     if (document.activeElement instanceof HTMLElement) {
       document.activeElement.blur();
@@ -2443,16 +2596,17 @@ export default function App() {
     setHudHideStep(0);
     setShowControlsHelp(stateRef.current.mapMode === 'labyrinth');
     setGameState('playing');
-    // In Shared Co-op, if a player died (not victory), respawning keeps shared enemies & walls intact!
-    if (
-      !wasVictory &&
-      stateRef.current.mapMode === 'labyrinth' &&
-      stateRef.current.labyrinthMultiplayerMode === 'shared' &&
-      worldRef.current
-    ) {
-      worldRef.current.respawnInPlaceWithoutReset();
-      roomSessionRef.current?.sendPlayerRespawn(worldRef.current.maxHp);
-      showToast('✨ Вы возродились у костра! Общие враги и стены сохранены.');
+    if (!wasVictory && worldRef.current) {
+      const res = worldRef.current.respawnInPlaceWithoutReset();
+      if (
+        stateRef.current.mapMode === 'labyrinth' &&
+        stateRef.current.labyrinthMultiplayerMode === 'shared'
+      ) {
+        roomSessionRef.current?.sendPlayerRespawn(Math.max(1, Math.round(worldRef.current.hp)));
+      }
+      showToast(
+        `✨ Вы воскресли ${res.locationLabel} (${res.percentRestored}% ОЗ/МП)! Слабость: −30% скорости на 2 мин (сон на кровати снимет за 30с).`
+      );
     } else {
       worldRef.current?.resetRun(stateRef.current.mapMode);
     }
@@ -2524,6 +2678,31 @@ export default function App() {
       });
       showToast(
         '🪵 Костёр сложен! Зажгите Огнём [1] · Окружите 3 стенами [B] для регена ×2 · Заклинание «Домой» — [F]!'
+      );
+    }
+  }, [showToast]);
+
+  // Build a low-poly Wooden Bed (`Кровать`) from 2 Firewood (`ancient_wood`); max 1 bed at a time
+  const handlePlaceBed = useCallback(() => {
+    const woodCount = stateRef.current.reagentInventory.ancient_wood || 0;
+    const interactLbl = formatKeyCodeLabel(stateRef.current.keybinds.interact);
+    if (woodCount < BED_WOOD_COST) {
+      showToast(`Нужно ${BED_WOOD_COST} дрова (сейчас: ${woodCount}). Срубите тис [${interactLbl}]!`);
+      return;
+    }
+    const bed = worldRef.current?.placeBed();
+    if (bed) {
+      setReagentInventory((prev) => {
+        const next = {
+          ...prev,
+          ancient_wood: Math.max(0, (prev.ancient_wood || 0) - BED_WOOD_COST),
+        };
+        stateRef.current.reagentInventory = next;
+        return next;
+      });
+      setBuildMenuOpen(false);
+      showToast(
+        `🛏️ Кровать поставлена! Нажмите [${interactLbl}] рядом, чтобы поспать (+50% реген ОЗ/МП) и воскресать с 80% ОЗ/МП!`
       );
     }
   }, [showToast]);
@@ -2775,8 +2954,8 @@ export default function App() {
         }
       }
 
-      // 5-state progressive [H] HUD visibility cycle:
-      if (e.code === 'KeyH' && gameState === 'playing' && !e.repeat) {
+      // 5-state progressive HUD visibility cycle (default [H]):
+      if (e.code === kb.toggleHud && gameState === 'playing' && !e.repeat) {
         e.preventDefault();
         setHudHideStep((prev) => ((prev + 1) % 5) as 0 | 1 | 2 | 3 | 4);
         return;
@@ -2834,17 +3013,35 @@ export default function App() {
       const allowSpellHotkeysInTraining = grimoireOpen && grimoireTab === 'training';
       if ((gameState === 'playing' && !grimoireOpen) || allowSpellHotkeysInTraining) {
         if (gameState === 'playing' && !grimoireOpen) {
-          // Period [.] ('Period' / 'NumpadDecimal' / '.' / 'ю') toggles Controls Help overlay anytime!
+          // Controls Help overlay toggle (default [.] Period key)
           if (
-            (e.code === 'Period' ||
-              e.code === 'NumpadDecimal' ||
-              e.key === '.' ||
-              e.key === 'ю' ||
-              e.key === 'Ю') &&
+            (e.code === kb.controlsHelp ||
+              (kb.controlsHelp === 'Period' &&
+                (e.code === 'NumpadDecimal' ||
+                  e.key === '.' ||
+                  e.key === 'ю' ||
+                  e.key === 'Ю'))) &&
             !e.repeat
           ) {
             e.preventDefault();
             setShowControlsHelp((prev) => !prev);
+            return;
+          }
+
+          // Construction Menu toggle (default [K])
+          if (e.code === kb.buildMenu && !e.repeat) {
+            e.preventDefault();
+            if (showControlsHelp) {
+              setShowControlsHelp(false);
+            }
+            setBuildMenuOpen((prev) => {
+              const nextOpen = !prev;
+              if (nextOpen && typeof document !== 'undefined' && document.pointerLockElement) {
+                exitingPointerLockProgrammaticallyRef.current = true;
+                document.exitPointerLock?.();
+              }
+              return nextOpen;
+            });
             return;
           }
 
@@ -2858,8 +3055,7 @@ export default function App() {
             e.code === 'ArrowUp' ||
             e.code === 'ArrowDown' ||
             e.code === 'ArrowLeft' ||
-            e.code === 'ArrowRight' ||
-            e.code === 'KeyE';
+            e.code === 'ArrowRight';
           if (isBoundActionKey) {
             if (showControlsHelp) {
               setShowControlsHelp(false);
@@ -2912,9 +3108,24 @@ export default function App() {
         }
 
         // Build Campfire (default [C])
+        // Magic Dash / Dodge (default [Q])
+        if (e.code === kb.dash && !e.repeat) {
+          e.preventDefault();
+          worldRef.current?.triggerPlayerDash();
+          return;
+        }
+
+        // Build Campfire (default [C])
         if (e.code === kb.campfire && !e.repeat) {
           e.preventDefault();
           handlePlaceCampfire();
+          return;
+        }
+
+        // Build Wooden Bed (default [V])
+        if (e.code === kb.buildBed && !e.repeat) {
+          e.preventDefault();
+          handlePlaceBed();
           return;
         }
 
@@ -2981,23 +3192,6 @@ export default function App() {
           } else {
             showToast(
               `Нет готового Зелья Маны (сварите у костра [${formatKeyCodeLabel(kb.inventory)}])`
-            );
-          }
-          return;
-        }
-
-        // Eat Cooked Food (default [V])
-        if (e.code === kb.eatFood && !e.repeat) {
-          e.preventDefault();
-          const food = stateRef.current.cookedFoods[0];
-          const batFood = stateRef.current.cookedBatFoods[0];
-          if (food) {
-            handleEatFood(food.id);
-          } else if (batFood) {
-            handleEatBatFood(batFood.id);
-          } else {
-            showToast(
-              `Нет готовой еды (приготовьте жаркое у костра [${formatKeyCodeLabel(kb.inventory)}])`
             );
           }
           return;
@@ -3114,8 +3308,7 @@ export default function App() {
     grimoireOpen,
     grimoireTab,
     handleDismantleWall,
-    handleEatBatFood,
-    handleEatFood,
+    handlePlaceBed,
     handlePlaceCampfire,
     handlePlaceWall,
     handlePushToTalkTrigger,
@@ -4755,26 +4948,53 @@ export default function App() {
               }`}
               style={{ backgroundColor: 'rgba(14, 12, 22, 0.88)' }}
             >
-              {/* Slim Red Health Bar with Heart, inline Level, and HP Number */}
-              <div className="relative h-4 sm:h-5 bg-[#241219] rounded overflow-hidden border border-[#7f1d1d] flex items-center">
-                <div
-                  className="h-full bg-[#dc2626] transition-all duration-150"
-                  style={{ width: `${Math.max(0, Math.min(100, (hud.hp / hud.maxHp) * 100))}%` }}
-                />
-                <div className="absolute inset-0 px-1.5 flex items-center justify-between text-[10px] sm:text-xs font-bold font-mono-num text-white hud-stroke leading-none">
-                  <span className="flex items-center gap-1">
-                    <svg viewBox="0 0 24 24" className="w-3 h-3 sm:w-3.5 sm:h-3.5 shrink-0" aria-hidden="true">
-                      <path
-                        d="M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z"
-                        fill="#fca5a5"
+              {/* Slim Red Health Bar with Heart, inline Level, HP Number, and 3s Green Heal Feedback */}
+              <div className="relative flex items-center">
+                <div className="relative flex-1 h-4 sm:h-5 bg-[#241219] rounded overflow-hidden border border-[#7f1d1d] flex items-center">
+                  <div
+                    className="h-full bg-[#dc2626] transition-all duration-150"
+                    style={{ width: `${Math.max(0, Math.min(100, (hud.hp / hud.maxHp) * 100))}%` }}
+                  />
+                  {hud.healFeedback && (() => {
+                    const curPct = Math.max(0, Math.min(100, (hud.hp / Math.max(1, hud.maxHp)) * 100));
+                    const prevPct = Math.max(0, Math.min(curPct, hud.healFeedback.prevHpRatio * 100));
+                    const gainPct = Math.max(0, curPct - prevPct);
+                    if (gainPct <= 0.1) return null;
+                    return (
+                      <div
+                        data-testid="hud-hp-heal-segment"
+                        className="absolute top-0 bottom-0 bg-[#22c55e] pointer-events-none"
+                        style={{
+                          left: `${prevPct}%`,
+                          width: `${gainPct}%`,
+                          boxShadow: '0 0 8px rgba(34, 197, 94, 0.85)',
+                        }}
                       />
-                    </svg>
-                    <span className="text-[#fde047] text-[9px] sm:text-[10px]">Ур.{playerLevel}</span>
-                  </span>
-                  <span>
-                    {hud.hp}/{hud.maxHp}
-                  </span>
+                    );
+                  })()}
+                  <div className="absolute inset-0 px-1.5 flex items-center justify-between text-[10px] sm:text-xs font-bold font-mono-num text-white hud-stroke leading-none">
+                    <span className="flex items-center gap-1">
+                      <svg viewBox="0 0 24 24" className="w-3 h-3 sm:w-3.5 sm:h-3.5 shrink-0" aria-hidden="true">
+                        <path
+                          d="M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z"
+                          fill="#fca5a5"
+                        />
+                      </svg>
+                      <span className="text-[#fde047] text-[9px] sm:text-[10px]">Ур.{playerLevel}</span>
+                    </span>
+                    <span>
+                      {hud.hp}/{hud.maxHp}
+                    </span>
+                  </div>
                 </div>
+                {hud.healFeedback && (
+                  <span
+                    data-testid="hud-hp-heal-badge"
+                    className="absolute left-full ml-1.5 top-1/2 -translate-y-1/2 px-1.5 py-0.5 rounded bg-[#14532d] border border-[#4ade80] text-[#86efac] text-[10px] sm:text-xs font-extrabold font-mono-num whitespace-nowrap shadow-md pointer-events-none"
+                  >
+                    +{hud.healFeedback.amount}
+                  </span>
+                )}
               </div>
 
               {/* Slim Blue Mana Bar with Crystal & MP Number */}
@@ -4811,6 +5031,30 @@ export default function App() {
                 />
               </div>
 
+              {/* Compact Magic Dash Status / Cooldown Badge on PC */}
+              {controlScheme !== 'mobile' && (
+                <button
+                  type="button"
+                  tabIndex={-1}
+                  data-testid="hud-dash-badge"
+                  onPointerDown={(e) => {
+                    e.stopPropagation();
+                    e.preventDefault();
+                    worldRef.current?.triggerPlayerDash();
+                  }}
+                  className={`w-full px-1.5 py-0.5 rounded border flex items-center justify-between text-[10px] font-mono-num leading-none transition-colors cursor-pointer ${
+                    hud.dashCooldown > 0.05
+                      ? 'bg-[#161321] border-[#334155] text-[#94a3b8]'
+                      : 'bg-[#0c2438] border-[#38bdf8]/70 text-[#7dd3fc] hover:border-[#7dd3fc]'
+                  }`}
+                >
+                  <span>💨 Рывок [{formatKeyCodeLabel(keybinds.dash)}]</span>
+                  <span className="font-bold">
+                    {hud.dashCooldown > 0.05 ? `${hud.dashCooldown.toFixed(1)}с` : 'Готов'}
+                  </span>
+                </button>
+              )}
+
               {/* Compact 2D Top-Down Radar ([M] toggles visibility; zero-space pill when collapsed) */}
               {radarVisible ? (
                 <div
@@ -4839,7 +5083,7 @@ export default function App() {
                       }}
                       className="px-1 sm:px-1.5 py-0.5 rounded bg-[#181426] hover:bg-[#26203b] border border-[#3b3154] text-[#fde047] font-bold text-left cursor-pointer whitespace-nowrap text-[8.5px] sm:text-[10px]"
                     >
-                      [M] Скрыть
+                      [{formatKeyCodeLabel(keybinds.radar)}] Скрыть
                     </button>
                     <span className="text-[#22d3ee] truncate">● Портал</span>
                     <span className="text-[#facc15] truncate">■ Сундук</span>
@@ -4861,7 +5105,7 @@ export default function App() {
                     }}
                     className="px-2 py-0.5 rounded border border-[#3b3154] bg-[#14111f] hover:bg-[#211c33] text-[10px] leading-tight font-mono-num font-bold text-[#cbd5e1] hover:text-[#fde047] cursor-pointer whitespace-nowrap"
                   >
-                    [M] Радар
+                    [{formatKeyCodeLabel(keybinds.radar)}] Радар
                   </button>
                 </div>
               )}
@@ -4873,7 +5117,8 @@ export default function App() {
                 hud.activeBatFoodBuff ||
                 hud.activeElementalAlly ||
                 hud.activeArcaneSword ||
-                hud.playerFearTimeLeft > 0.05) && (
+                hud.playerFearTimeLeft > 0.05 ||
+                (hud.respawnWeaknessTimeLeft || 0) > 0.05) && (
                 <div
                   data-testid="hud-buff-pills"
                   className="flex flex-wrap gap-1 pt-0.5"
@@ -4949,6 +5194,25 @@ export default function App() {
                       🐻 {Math.ceil(hud.playerFearTimeLeft)}с
                     </span>
                   )}
+
+                  {(hud.respawnWeaknessTimeLeft || 0) > 0.05 && (() => {
+                    const totalSec = Math.ceil(hud.respawnWeaknessTimeLeft || 0);
+                    const mins = Math.floor(totalSec / 60);
+                    const secs = String(totalSec % 60).padStart(2, '0');
+                    return (
+                      <span
+                        data-testid="hud-respawn-weakness-badge"
+                        className={`px-1.5 py-0.5 rounded border text-[10px] leading-none font-mono-num whitespace-nowrap ${
+                          hud.isSleepingOnBed
+                            ? 'bg-[#2e1e0f] border-[#fbbf24] text-[#fde68a]'
+                            : 'bg-[#2f1219] border-[#fb7185] text-[#fecdd3]'
+                        }`}
+                      >
+                        💀 -30% {mins}:{secs}
+                        {hud.isSleepingOnBed ? ' ×4' : ''}
+                      </span>
+                    );
+                  })()}
                 </div>
               )}
             </div>
@@ -5118,7 +5382,11 @@ export default function App() {
                       : 'border-[#fbbf24] bg-[#21180d] hover:bg-[#332514] text-[#fde68a]'
                   }`}
                 >
-                  <span>🏗️ Строить</span>
+                  <span>
+                    {controlScheme === 'mobile'
+                      ? '🏗️ Строить'
+                      : `🏗️ Строить [${formatKeyCodeLabel(keybinds.buildMenu)}]`}
+                  </span>
                 </button>
 
                 {buildMenuOpen && (
@@ -5146,10 +5414,28 @@ export default function App() {
                     >
                       <span className="flex items-center gap-2">
                         <ItemBadgeIcon kind="campfire" size={22} />
-                        <span>Костёр [C]</span>
+                        <span>Костёр [{formatKeyCodeLabel(keybinds.campfire)}]</span>
                       </span>
                       <span className="font-mono-num text-[11px] text-[#fdba74]">
                         -{CAMPFIRE_WOOD_COST} Дрова
+                      </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      data-testid="hud-place-bed-btn"
+                      onClick={(e) => {
+                        e.currentTarget.blur();
+                        handlePlaceBed();
+                      }}
+                      className="w-full px-3 py-2 rounded-lg border border-[#3b82f6] bg-[#10182b] hover:bg-[#172542] text-[#bfdbfe] text-xs font-bold transition-colors cursor-pointer flex items-center justify-between"
+                    >
+                      <span>
+                        🛏️ Кровать{hud.hasBed ? ' (есть ✓)' : ''} [
+                        {formatKeyCodeLabel(keybinds.buildBed)}]
+                      </span>
+                      <span className="font-mono-num text-[11px] text-[#93c5fd]">
+                        -{BED_WOOD_COST} Дрова
                       </span>
                     </button>
 
@@ -5162,7 +5448,8 @@ export default function App() {
                       className="w-full px-3 py-2 rounded-lg border border-[#fbbf24] bg-[#21180d] hover:bg-[#332514] text-[#fde68a] text-xs font-bold transition-colors cursor-pointer flex items-center justify-between"
                     >
                       <span>
-                        🧱 Стена ({hud.builtWallsCount || 0}/{MAX_BUILT_WALLS}) [B]
+                        🧱 Стена ({hud.builtWallsCount || 0}/{MAX_BUILT_WALLS}) [
+                        {formatKeyCodeLabel(keybinds.wall)}]
                       </span>
                       <span className="font-mono-num text-[11px] text-[#fde047]">
                         -{WALL_WOOD_COST} Дрова
@@ -5182,7 +5469,7 @@ export default function App() {
                       }`}
                     >
                       <span>
-                        🔨 Сломать [N]{' '}
+                        🔨 Сломать [{formatKeyCodeLabel(keybinds.dismantleWall)}]{' '}
                         <span className="text-[10px] font-normal opacity-90">
                           ({hud.aimedWallId ? 'в прицеле ✓' : 'по прицелу'})
                         </span>
@@ -5391,6 +5678,47 @@ export default function App() {
                 </div>
               )}
 
+              {/* Sleeping on Craftable Bed HUD Indicator (+50% HP & MP Regen) */}
+              {hud.isSleepingOnBed && !hud.downedState && (
+                <div
+                  data-testid="hud-sleep-banner"
+                  className="mt-1.5 px-3.5 py-2 rounded-xl border border-[#60a5fa] shadow-xl pointer-events-none text-xs font-bold text-[#dbeafe] text-center"
+                  style={{ backgroundColor: 'rgba(15, 23, 42, 0.94)' }}
+                >
+                  🛏️ Сон: реген ОЗ и МП +50%
+                  {(hud.respawnWeaknessTimeLeft || 0) > 0.05 ? ' · Снятие слабости ×4' : ''} ·
+                  Движение/Каст прервёт сон
+                </div>
+              )}
+
+              {/* Co-op Ally Revive Hold Progress Bar (2.5s) */}
+              {hud.reviveProgress && (
+                <div
+                  data-testid="hud-revive-progress"
+                  className="mt-1.5 w-[260px] p-2.5 rounded-xl border-2 border-[#4ade80] shadow-xl pointer-events-none"
+                  style={{ backgroundColor: 'rgba(10, 26, 18, 0.95)' }}
+                >
+                  <div className="flex items-center justify-between text-[11px] font-bold font-mono-num text-[#bbf7d0] mb-1">
+                    <span>💚 Поднятие «{hud.reviveProgress.targetName}»...</span>
+                    <span>
+                      {hud.reviveProgress.progress.toFixed(1)}/{hud.reviveProgress.total.toFixed(1)}с
+                    </span>
+                  </div>
+                  <div className="w-full h-2.5 bg-[#09080d] rounded-full overflow-hidden border border-[#166534]">
+                    <div
+                      className="h-full bg-gradient-to-r from-[#22c55e] to-[#86efac] transition-all duration-75"
+                      style={{
+                        width: `${Math.min(
+                          100,
+                          (hud.reviveProgress.progress / Math.max(0.1, hud.reviveProgress.total)) *
+                            100
+                        )}%`,
+                      }}
+                    />
+                  </div>
+                </div>
+              )}
+
               {/* 2-STEP TREASURE CHEST CONTENTS PREVIEW WINDOW (1st [E] opens & shows contents; 2nd [E] takes items!) */}
               {hud.openChestPreview && (
                 <div
@@ -5487,7 +5815,7 @@ export default function App() {
                     onClick={() => worldRef.current?.collectActivePreviewChest()}
                     className="w-full py-2 px-3 rounded-lg bg-[#22c55e] hover:bg-[#4ade80] text-[#09080d] text-xs font-extrabold uppercase tracking-wider shadow-lg transition-colors cursor-pointer flex items-center justify-center gap-1.5"
                   >
-                    <span>[E] Взять всё из сундука</span>
+                    <span>[{formatKeyCodeLabel(keybinds.interact)}] Взять всё из сундука</span>
                   </button>
                 </div>
               )}
@@ -5553,6 +5881,48 @@ export default function App() {
             </div>
           )}
 
+          {/* Co-op Downed 25s Bleedout Overlay (viewport-centered, always visible regardless of hudHideStep) */}
+          {hud.downedState && (
+            <div
+              data-testid="hud-downed-overlay"
+              className="fixed inset-x-0 top-1/2 -translate-y-1/2 z-30 flex justify-center px-4 pointer-events-none"
+            >
+              <div
+                className="w-full max-w-sm p-4 rounded-xl border-2 border-[#ef4444] shadow-2xl pointer-events-auto text-center space-y-3"
+                style={{ backgroundColor: 'rgba(20, 10, 14, 0.94)' }}
+              >
+                <div className="text-sm font-bold text-[#fca5a5] font-mono-num">
+                  ⏳ Вы повержены: {Math.ceil(hud.downedState.remainingSec)}с · Ждите союзника [
+                  {formatKeyCodeLabel(keybinds.interact)}]
+                </div>
+                <div className="w-full h-2.5 bg-[#09080d] rounded-full overflow-hidden border border-[#7f1d1d]">
+                  <div
+                    className="h-full bg-gradient-to-r from-[#ef4444] to-[#f97316] transition-all duration-100"
+                    style={{
+                      width: `${Math.min(
+                        100,
+                        Math.max(
+                          0,
+                          (hud.downedState.remainingSec /
+                            Math.max(1, hud.downedState.totalSec)) *
+                            100
+                        )
+                      )}%`,
+                    }}
+                  />
+                </div>
+                <button
+                  type="button"
+                  data-testid="downed-give-up-btn"
+                  onClick={() => worldRef.current?.giveUpDowned()}
+                  className="w-full py-2.5 px-3 rounded-lg border border-[#ef4444] bg-[#7f1d1d] hover:bg-[#991b1b] text-white text-xs font-bold transition-colors cursor-pointer"
+                >
+                  💀 Не ждать (К выбору возрождения)
+                </button>
+              </div>
+            </div>
+          )}
+
           {/* =====================================================================
               CONTROLS HELP OVERLAY (Shown at Labyrinth start & toggled via [.] Period key;
               auto-closes after 15s or on any action key!)
@@ -5584,7 +5954,7 @@ export default function App() {
                       onClick={() => setShowControlsHelp(false)}
                       className="px-2 py-0.5 text-[11px] font-bold rounded bg-[#231e36] hover:bg-[#322b4d] text-[#cbd5e1] cursor-pointer"
                     >
-                      Закрыть [ . ]
+                      Закрыть [ {formatKeyCodeLabel(keybinds.controlsHelp)} ]
                     </button>
                   </div>
                 </div>
@@ -5635,8 +6005,24 @@ export default function App() {
                     </strong>
                   </div>
                   <div className="flex items-center justify-between py-0.5">
-                    <span className="text-[#94a3b8]">Сундук (осмотр / взять) / Сбор:</span>
-                    <strong className="text-[#4ade80]">[E] (2 нажатия для сундука)</strong>
+                    <span className="text-[#94a3b8]">Магический рывок (уворот):</span>
+                    <strong className="text-[#38bdf8]">
+                      [{formatKeyCodeLabel(keybinds.dash)}] (4м · неуязвимость 0.2с · КД{' '}
+                      {DASH_COOLDOWN_SEC}с)
+                    </strong>
+                  </div>
+                  <div className="flex items-center justify-between py-0.5">
+                    <span className="text-[#94a3b8]">Сундук / Сбор / Сон / Поднять:</span>
+                    <strong className="text-[#4ade80]">
+                      [{formatKeyCodeLabel(keybinds.interact)}] (2 нажатия для сундука)
+                    </strong>
+                  </div>
+                  <div className="flex items-center justify-between py-0.5">
+                    <span className="text-[#94a3b8]">Меню «Строить» / Кровать:</span>
+                    <strong className="text-[#93c5fd]">
+                      [{formatKeyCodeLabel(keybinds.buildMenu)}] / [
+                      {formatKeyCodeLabel(keybinds.buildBed)}] (-2🪵)
+                    </strong>
                   </div>
                   <div className="flex items-center justify-between py-0.5">
                     <span className="text-[#94a3b8]">Сложить костёр (макс. 1):</span>
@@ -5667,16 +6053,17 @@ export default function App() {
                     </strong>
                   </div>
                   <div className="flex items-center justify-between py-0.5">
-                    <span className="text-[#94a3b8]">Зелье ОЗ / Зелье МП / Еда:</span>
+                    <span className="text-[#94a3b8]">Зелье ОЗ / Зелье МП:</span>
                     <strong className="text-[#4ade80]">
                       [{formatKeyCodeLabel(keybinds.healPotion)}] / [
-                      {formatKeyCodeLabel(keybinds.manaPotion)}] / [
-                      {formatKeyCodeLabel(keybinds.eatFood)}]
+                      {formatKeyCodeLabel(keybinds.manaPotion)}]
                     </strong>
                   </div>
                   <div className="flex items-center justify-between py-0.5">
                     <span className="text-[#94a3b8]">Скрыть интерфейс по шагам:</span>
-                    <strong className="text-[#fde047]">[H] (5 нажатий)</strong>
+                    <strong className="text-[#fde047]">
+                      [{formatKeyCodeLabel(keybinds.toggleHud)}] (5 нажатий)
+                    </strong>
                   </div>
                   <div className="flex items-center justify-between py-0.5">
                     <span className="text-[#94a3b8]">Мини-радар (вкл / выкл для FPS):</span>
@@ -5687,7 +6074,7 @@ export default function App() {
                 </div>
 
                 <div className="text-[11px] text-center text-[#a39bb5] pt-1 border-t border-[#2a233d]">
-                  Нажмите <strong>[ . ] (Точка)</strong> в любой момент, чтобы снова открыть подсказку · Режим управления можно сменить в Настройках <strong>[Esc]</strong>
+                  Нажмите <strong>[ {formatKeyCodeLabel(keybinds.controlsHelp)} ]</strong> в любой момент, чтобы снова открыть подсказку · Клавиши и управление настраиваются в Паузе <strong>[Esc]</strong>
                 </div>
               </div>
             </div>
@@ -5801,7 +6188,18 @@ export default function App() {
                     onPointerDown={(e) => {
                       e.stopPropagation();
                       e.preventDefault();
+                      worldRef.current?.setMobileHoldInteract(true);
                       worldRef.current?.tryHarvestOrInteract();
+                    }}
+                    onPointerUp={(e) => {
+                      e.stopPropagation();
+                      worldRef.current?.setMobileHoldInteract(false);
+                    }}
+                    onPointerCancel={() => {
+                      worldRef.current?.setMobileHoldInteract(false);
+                    }}
+                    onPointerLeave={() => {
+                      worldRef.current?.setMobileHoldInteract(false);
                     }}
                     className="w-[48px] h-[48px] rounded-full border-2 border-[#4ade80] bg-[#16a34a]/90 active:scale-95 text-white font-bold text-xs flex flex-col items-center justify-center leading-tight shadow-[0_0_16px_rgba(34,197,94,0.6)] cursor-pointer"
                   >
@@ -5870,21 +6268,67 @@ export default function App() {
                   </div>
                 )}
 
-                <button
-                  type="button"
-                  data-testid="mobile-cast-btn"
-                  onPointerDown={(e) => {
-                    e.stopPropagation();
-                    e.preventDefault();
-                    handleMobileCastTap();
-                  }}
-                  className="w-[62px] h-[62px] rounded-full border-2 border-[#fde047] bg-gradient-to-br from-[#f59e0b] to-[#ea580c] active:scale-95 text-white font-extrabold flex flex-col items-center justify-center leading-tight shadow-[0_0_22px_rgba(245,158,11,0.6)] cursor-pointer"
-                >
-                  <span className="text-lg leading-none">⚡</span>
-                  <span className="text-[10px] tracking-tight">КАСТ</span>
-                </button>
+                <div className="flex items-end gap-1.5">
+                  <button
+                    type="button"
+                    data-testid="mobile-dash-btn"
+                    onPointerDown={(e) => {
+                      e.stopPropagation();
+                      e.preventDefault();
+                      worldRef.current?.triggerPlayerDash();
+                    }}
+                    className={`relative overflow-hidden w-[44px] h-[44px] rounded-full border-2 font-bold text-xs flex flex-col items-center justify-center leading-none active:scale-95 cursor-pointer ${
+                      hud.dashCooldown > 0.05
+                        ? 'border-[#475569] bg-[#161321]/90 text-[#94a3b8]'
+                        : 'border-[#38bdf8] bg-[#0c2438]/92 text-[#e0f2fe] shadow-[0_0_14px_rgba(56,189,248,0.5)]'
+                    }`}
+                  >
+                    <span className="text-base leading-none">💨</span>
+                    {hud.dashCooldown > 0.05 && (
+                      <span className="text-[9px] font-mono-num text-white hud-stroke">
+                        {Math.ceil(hud.dashCooldown)}с
+                      </span>
+                    )}
+                  </button>
+
+                  <button
+                    type="button"
+                    data-testid="mobile-cast-btn"
+                    onPointerDown={(e) => {
+                      e.stopPropagation();
+                      e.preventDefault();
+                      handleMobileCastTap();
+                    }}
+                    className="w-[62px] h-[62px] rounded-full border-2 border-[#fde047] bg-gradient-to-br from-[#f59e0b] to-[#ea580c] active:scale-95 text-white font-extrabold flex flex-col items-center justify-center leading-tight shadow-[0_0_22px_rgba(245,158,11,0.6)] cursor-pointer"
+                  >
+                    <span className="text-lg leading-none">⚡</span>
+                    <span className="text-[10px] tracking-tight">КАСТ</span>
+                  </button>
+                </div>
               </div>
             </>
+          )}
+
+          {/* Last Drawn Spell Readout (Bottom-Right, 3s, single replaceable line, zero backdrop-blur) */}
+          {lastDrawnCastInfo && hudHideStep < 3 && (
+            <div
+              key={lastDrawnCastInfo.id}
+              data-testid="hud-last-drawn-cast"
+              className={`fixed z-20 pointer-events-none px-2.5 py-1 rounded-lg border text-xs font-mono-num font-bold whitespace-nowrap shadow-lg ${
+                controlScheme === 'mobile' ? 'bottom-[190px] right-2' : 'bottom-3 right-3'
+              }`}
+              style={{
+                backgroundColor: 'rgba(14, 12, 22, 0.92)',
+                borderColor: lastDrawnCastInfo.color,
+                color: '#f8fafc',
+              }}
+            >
+              <span style={{ color: lastDrawnCastInfo.color }}>{lastDrawnCastInfo.spellName}</span>
+              <span className="text-[#94a3b8]"> · </span>
+              <span className="text-[#fde047]">{lastDrawnCastInfo.accuracy}%</span>
+              <span className="text-[#94a3b8]"> · </span>
+              <span className="text-white">{lastDrawnCastInfo.valueLabel}</span>
+            </div>
           )}
 
           <div
@@ -5909,7 +6353,9 @@ export default function App() {
                   }}
                   className="px-3 py-1 rounded-lg border border-[#3b3154] bg-[#14111f]/90 hover:bg-[#231e36] text-[11px] font-mono-num text-[#cbd5e1] transition-colors cursor-pointer"
                 >
-                  {hudHideStep < 4 ? '[H] Скрыть интерфейс' : '[H] Вернуть интерфейс'}
+                  {hudHideStep < 4
+                    ? `[${formatKeyCodeLabel(keybinds.toggleHud)}] Скрыть интерфейс`
+                    : `[${formatKeyCodeLabel(keybinds.toggleHud)}] Вернуть интерфейс`}
                 </button>
 
                 {hudHideStep < 3 && (
@@ -5923,7 +6369,7 @@ export default function App() {
                     }}
                     className="px-2.5 py-1 rounded-lg border border-[#3b3154] bg-[#14111f]/90 hover:bg-[#231e36] text-[11px] font-mono-num text-[#fde047] transition-colors cursor-pointer"
                   >
-                    [ . ] Подсказка кнопок
+                    [ {formatKeyCodeLabel(keybinds.controlsHelp)} ] Подсказка кнопок
                   </button>
                 )}
               </div>
@@ -6600,28 +7046,59 @@ export default function App() {
             </div>
 
             <div className="flex flex-col gap-2.5">
-              {endStats?.victory && (
-                <button
-                  type="button"
-                  data-testid="victory-start-nightmare-btn"
-                  onClick={() => {
-                    setSelectedDifficulty(2);
-                    worldRef.current?.setDifficultyTier(2);
-                    handleStartGameWithMode('labyrinth', labyrinthMultiplayerMode, 1);
-                  }}
-                  className="w-full py-3.5 text-sm font-bold uppercase tracking-wider bg-[#dc2626] hover:bg-[#ef4444] text-white rounded-lg transition-colors cursor-pointer shadow-lg"
-                >
-                  🔥 Начать Сложность II: Кошмар (Этап 1)
-                </button>
+              {endStats?.victory ? (
+                <>
+                  <button
+                    type="button"
+                    data-testid="victory-start-nightmare-btn"
+                    onClick={() => {
+                      setSelectedDifficulty(2);
+                      worldRef.current?.setDifficultyTier(2);
+                      handleStartGameWithMode('labyrinth', labyrinthMultiplayerMode, 1);
+                    }}
+                    className="w-full py-3.5 text-sm font-bold uppercase tracking-wider bg-[#dc2626] hover:bg-[#ef4444] text-white rounded-lg transition-colors cursor-pointer shadow-lg"
+                  >
+                    🔥 Начать Сложность II: Кошмар (Этап 1)
+                  </button>
+                  <button
+                    type="button"
+                    data-start="true"
+                    onClick={handleRestartGame}
+                    className="w-full py-3.5 text-sm font-bold uppercase tracking-wider bg-[#f59e0b] hover:bg-[#fbbf24] text-[#09080d] rounded-lg transition-colors cursor-pointer"
+                  >
+                    Сыграть Снова
+                  </button>
+                </>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    data-start="true"
+                    data-testid="death-respawn-checkpoint-btn"
+                    onClick={handleRespawnCheckpoint}
+                    className="w-full py-3 px-3 text-sm font-bold bg-[#16a34a] hover:bg-[#22c55e] text-white rounded-lg transition-colors cursor-pointer shadow-lg flex flex-col items-center gap-0.5"
+                  >
+                    <span>
+                      {hud.hasBed
+                        ? '🛏️ Воскреснуть у кровати (80% ОЗ/МП)'
+                        : hud.hasCampfire
+                        ? '🔥 Воскреснуть у костра (40% ОЗ/МП)'
+                        : '📍 Воскреснуть в начале карты (40% ОЗ/МП)'}
+                    </span>
+                    <span className="text-[11px] font-medium text-[#dcfce7]/95">
+                      −30% скорости на 2 мин (сон снимает за 30с)
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="death-restart-stage-btn"
+                    onClick={handleFullStageRestart}
+                    className="w-full py-3 px-3 text-sm font-bold bg-[#f59e0b] hover:bg-[#fbbf24] text-[#09080d] rounded-lg transition-colors cursor-pointer"
+                  >
+                    🔄 Начать карту сначала (100% ОЗ/МП · без дебаффа)
+                  </button>
+                </>
               )}
-              <button
-                type="button"
-                data-start="true"
-                onClick={handleRestartGame}
-                className="w-full py-3.5 text-sm font-bold uppercase tracking-wider bg-[#f59e0b] hover:bg-[#fbbf24] text-[#09080d] rounded-lg transition-colors cursor-pointer"
-              >
-                Сыграть Снова
-              </button>
               <button
                 type="button"
                 onClick={() =>

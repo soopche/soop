@@ -234,18 +234,23 @@ export const SPELL_ORDER: SpellId[] = [
 
 export type KeybindActionId =
   | SpellId
+  | 'dash'
   | 'voice'
   | 'quickCast'
+  | 'interact'
+  | 'buildMenu'
   | 'campfire'
+  | 'buildBed'
   | 'wall'
   | 'dismantleWall'
   | 'healPotion'
   | 'manaPotion'
-  | 'eatFood'
   | 'inventory'
   | 'spellsTab'
   | 'questsTab'
   | 'radar'
+  | 'toggleHud'
+  | 'controlsHelp'
   | 'pause';
 
 export type KeybindMap = Record<KeybindActionId, string>;
@@ -253,6 +258,65 @@ export type KeybindMap = Record<KeybindActionId, string>;
 export const KEYBINDS_STORAGE_KEY = 'vox_arcanum_keybinds_v1';
 export const ALT_AIM_OPTS_STORAGE_KEY = 'vox_arcanum_alt_aim_opts_v1';
 export const ESC_FULLSCREEN_EXIT_MS = 2000;
+
+export const DASH_DISTANCE_M = 4.0;
+export const DASH_COOLDOWN_SEC = 5.0;
+export const DASH_DURATION_SEC = 0.16;
+export const DASH_IFRAME_SEC = 0.2;
+
+export type EliteAffixId = 'swift' | 'vampiric' | 'explosive' | 'stone';
+
+export interface EliteAffixDef {
+  id: EliteAffixId;
+  prefix: string;
+  ringColorHex: string;
+  ringColorInt: number;
+  description: string;
+}
+
+export const ELITE_AFFIX_IDS: readonly EliteAffixId[] = [
+  'swift',
+  'vampiric',
+  'explosive',
+  'stone',
+];
+
+export const ELITE_AFFIX_DEFS: Record<EliteAffixId, EliteAffixDef> = {
+  swift: {
+    id: 'swift',
+    prefix: 'Стремительный',
+    ringColorHex: '#38bdf8',
+    ringColorInt: 0x38bdf8,
+    description: 'Ускоренное передвижение (+32%)',
+  },
+  vampiric: {
+    id: 'vampiric',
+    prefix: 'Вампир',
+    ringColorHex: '#ef4444',
+    ringColorInt: 0xef4444,
+    description: 'Исцеляется на 25% от нанесённого урона',
+  },
+  explosive: {
+    id: 'explosive',
+    prefix: 'Взрывной',
+    ringColorHex: '#f97316',
+    ringColorInt: 0xf97316,
+    description: 'Взрывается через 1.5с после смерти (28 ур.)',
+  },
+  stone: {
+    id: 'stone',
+    prefix: 'Каменный',
+    ringColorHex: '#a8a29e',
+    ringColorInt: 0xa8a29e,
+    description: 'Повышенная прочность (+50% ОЗ)',
+  },
+};
+
+export const ELITE_SPAWN_CHANCE = 1 / 9;
+export const ELITE_EXPLOSIVE_DELAY_SEC = 1.5;
+export const ELITE_EXPLOSIVE_RADIUS_M = 4.5;
+export const ELITE_EXPLOSIVE_DAMAGE = 28;
+export const ELITE_ARTIFACT_DROP_CHANCE = 0.35;
 
 export const DEFAULT_KEYBINDS_WIN: KeybindMap = {
   incendio: 'Digit1',
@@ -266,26 +330,34 @@ export const DEFAULT_KEYBINDS_WIN: KeybindMap = {
   teleport: 'Backquote',
   campfire_teleport: 'KeyF',
   cooldown_reset: 'KeyG',
+  dash: 'KeyQ',
   voice: 'KeyR',
   quickCast: 'Space',
+  interact: 'KeyE',
+  buildMenu: 'KeyK',
   campfire: 'KeyC',
+  buildBed: 'KeyV',
   wall: 'KeyB',
   dismantleWall: 'KeyN',
   healPotion: 'KeyZ',
   manaPotion: 'KeyX',
-  eatFood: 'KeyV',
   inventory: 'KeyI',
   spellsTab: 'KeyU',
   questsTab: 'KeyY',
   radar: 'KeyM',
+  toggleHud: 'KeyH',
+  controlsHelp: 'Period',
   pause: 'KeyP',
 };
 
 export const DEFAULT_KEYBINDS_MAC: KeybindMap = {
   ...DEFAULT_KEYBINDS_WIN,
-  arcane_sword: 'KeyQ',
+  dash: 'KeyQ',
+  arcane_sword: 'Digit8',
   vera_verto: 'Digit7',
   teleport: 'Backquote',
+  radar: 'KeyM',
+  buildBed: 'KeyV',
   pause: 'KeyP',
 };
 
@@ -305,19 +377,28 @@ export const KEYBIND_ACTION_META: ReadonlyArray<{
   { id: 'teleport', label: 'Заклинание: Прыжок', group: 'spells' },
   { id: 'campfire_teleport', label: 'Заклинание: Домой', group: 'spells' },
   { id: 'cooldown_reset', label: 'Заклинание: Перезарядка', group: 'spells' },
+  { id: 'dash', label: 'Магический рывок (уворот)', group: 'actions' },
   { id: 'voice', label: 'Микрофон (Голос)', group: 'actions' },
   { id: 'quickCast', label: 'Быстрый каст (20%)', group: 'actions' },
+  {
+    id: 'interact',
+    label: 'Взаимодействие / Сбор / Сундук / Сон / Поднять союзника',
+    group: 'actions',
+  },
+  { id: 'buildMenu', label: 'Меню строительства («Строить»)', group: 'actions' },
   { id: 'campfire', label: 'Поставить костёр', group: 'actions' },
+  { id: 'buildBed', label: 'Построить кровать', group: 'actions' },
   { id: 'wall', label: 'Построить стену', group: 'actions' },
   { id: 'dismantleWall', label: 'Сломать стену', group: 'actions' },
   { id: 'healPotion', label: 'Зелье здоровья', group: 'actions' },
   { id: 'manaPotion', label: 'Зелье маны', group: 'actions' },
-  { id: 'eatFood', label: 'Съесть еду', group: 'actions' },
-  { id: 'inventory', label: 'Инвентарь / Артефакты', group: 'actions' },
-  { id: 'spellsTab', label: 'Заклинания (Гримуар)', group: 'actions' },
-  { id: 'questsTab', label: 'Квесты (Гримуар)', group: 'actions' },
-  { id: 'radar', label: 'Мини-радар (вкл/выкл)', group: 'actions' },
-  { id: 'pause', label: 'Пауза / Настройки', group: 'actions' },
+  { id: 'inventory', label: 'Инвентарь (Рюкзак)', group: 'actions' },
+  { id: 'spellsTab', label: 'Вкладка «Заклинания»', group: 'actions' },
+  { id: 'questsTab', label: 'Вкладка «Квесты»', group: 'actions' },
+  { id: 'radar', label: 'Мини-радар (Карта)', group: 'actions' },
+  { id: 'toggleHud', label: 'Скрыть / вернуть интерфейс', group: 'actions' },
+  { id: 'controlsHelp', label: 'Подсказка кнопок', group: 'actions' },
+  { id: 'pause', label: 'Пауза (альтернатива Esc / macOS)', group: 'actions' },
 ];
 
 export function formatKeyCodeLabel(code: string): string {
@@ -364,6 +445,20 @@ export function sanitizeKeybinds(
     const val = src[key];
     if (typeof val === 'string' && val.trim().length > 0 && val.length <= 24) {
       result[key] = val.trim();
+    }
+  }
+  // Safe migration: ensure radar stays 'KeyM' if unset/conflicting and buildBed defaults to 'KeyV'
+  if (typeof src.radar !== 'string' || !src.radar.trim()) {
+    result.radar = 'KeyM';
+  }
+  if (
+    typeof src.buildBed !== 'string' ||
+    !src.buildBed.trim() ||
+    result.buildBed === result.radar
+  ) {
+    result.buildBed = result.radar === 'KeyV' ? fallback.buildBed : 'KeyV';
+    if (result.radar === result.buildBed) {
+      result.radar = 'KeyM';
     }
   }
   return result;
@@ -540,6 +635,16 @@ export const WALL_DISMANTLE_WOOD_REFUND = 1; // При поломке стены
 export const CAMPFIRE_SHELTER_MIN_WALLS = 3; // Если костёр окружён 3 стенами
 export const CAMPFIRE_SHELTER_RADIUS = 6.5; // Радиус вокруг костра для зачёта окружающих стен
 export const CAMPFIRE_SHELTER_REGEN_MULTIPLIER = 2.0; // Восстановление ОЗ и МП у окружённого 3 стенами костра увеличивается в 2 раза
+export const BED_WOOD_COST = 2; // Кровать стоит 2 дерева (ancient_wood)
+export const BED_INTERACT_RADIUS = 3.2; // Радиус взаимодействия с кроватью [E]
+export const BED_SLEEP_REGEN_MULTIPLIER = 1.5; // +50% к восстановлению ОЗ и МП во сне
+export const DOWNED_DURATION_SEC = 25.0; // 25 секунд в состоянии "Повержен" в кооперативе
+export const REVIVE_HOLD_DURATION_SEC = 2.5; // Удерживать [E] 2.5с для поднятия союзника
+export const REVIVE_ALLY_MANA_COST = 15; // 15 МП для поднятия поверженного союзника
+export const REVIVE_RADIUS_M = 3.4; // Радиус поднятия поверженного союзника
+export const RESPAWN_DEBUFF_DURATION_SEC = 120.0; // 2 минуты слабости после возрождения на чекпоинте
+export const RESPAWN_DEBUFF_SPEED_FACTOR = 0.7; // -30% к скорости передвижения
+export const RESPAWN_DEBUFF_SLEEP_DRAIN_MULT = 4.0; // Сон на кровати снимает слабость в 4 раза быстрее (30с = 2 мин)
 export const HARVEST_NODE_RESPAWN_SEC = 60.0; // Trees and plants disappear and respawn in 1 minute (60s)
 export const BARREL_RESPAWN_SEC = 60.0; // Red explosive barrels respawn 1 minute (60s) after exploding
 export const RUNE_BUTTON_SCALE = 0.49; // Rune Gate buttons are 30% smaller again (0.7 * 0.7 = 0.49x scale) so harder to hit!
@@ -1769,7 +1874,7 @@ export const SPELLS: Record<SpellId, SpellDef> = {
     latinName: 'Gladius Arcanus',
     roleClue: 'Магический Меч [8] · Удары ПКМ влево/вправо (раз в 1с, на 6 ур. 2 меча раз в 0.7с) · КД 60с',
     description:
-      'Призывает большой Магический Меч для ударов на средней дистанции движением ПКМ вправо или влево. Упрощённый жест в одну линию: верхний клинок и ручка без гарды. Длительность: 3с [Пробел], 10с [Голос], 7–20с [Рисунок]. Урон: 10 [Пробел], 29 [Голос], 20–40 [Рисунок]. С 4 ур. можно голосом [R] усилить меч стихией: «Огонь» (+20% урона и поджог), «Мороз» (замедление врагов) или «Молния»/«Ток» (+40% урона)! На 6 ур. появляется второй меч в левую руку (вправо — бьёт правая рука, влево — левая рука, урон раз в 0.7 сек). Перезарядка 60 сек.',
+      'Призывает большой Магический Меч для ударов на средней дистанции движением ПКМ вправо или влево. Упрощённый жест в одну линию: верхний клинок и ручка без гарды. Длительность: 3с [Пробел], 10с [Голос], 7–20с [Рисунок]. Урон: 10 [Пробел], 29 [Голос], 20–40 [Рисунок]. С 4 ур. открывается голосовое усиление стихией [R]: «Огонь» (поджог и +20% урона), «Мороз» (замедление и +2.5м дальность) или «Молния»/«Ток» (+40% урона)! На 6 ур. появляется второй меч в левую руку (вправо — бьёт правая рука, влево — левая рука, урон раз в 0.7 сек). Перезарядка 60 сек.',
     voiceTriggers: [
       'меч',
       'мечь',
@@ -3101,20 +3206,20 @@ export interface ArcaneSwordCastStats {
   cooldownSec: number; // 60s base
   swingCooldownSec: number; // 1.0s between damaging swings (0.7s at Level 6)
   range: number; // 5.8m reach
-  ignitesOnHit: boolean; // True at Spell Level 4+
+  ignitesOnHit: boolean; // False by default; Lv.4+ unlocks voice elemental infusions (Fire ignites)
   stunsOnHitSec: number; // 0 (stun removed at Level 6)
   stunDurationSec: number; // Alias for stunsOnHitSec
   dualWield: boolean; // True at Spell Level 6 (second sword in left hand)
 }
 
 /**
- * Calculates stats for the summoned Arcane Sword (`Магический Меч` [8]):
+ * Calculates stats for the summoned Arcane Sword (`Магический Меч` [Caps]):
  * - Duration: 3.0s if quick-cast (`[Пробел]`), 10.0s if voice-cast (`[R]`), 7.0..20.0s if drawn (`[ПКМ]`),
  *   plus +1.5s per spell upgrade level above 1!
- * - Damage: 10 if quick-cast, 25 if voice-cast, 20..40 if drawn, scaled by spell upgrade level!
+ * - Damage: 10 if quick-cast, 29 if voice-cast, 20..40 if drawn, scaled by spell upgrade level!
  * - Cooldown: 60 seconds (`ARCANE_SWORD_COOLDOWN_SEC`).
  * - Swing damage cooldown: once per 1.0 second (`0.7` seconds at Level 6).
- * - Level 4+: Sword hits ignite enemies (`ignitesOnHit = true`).
+ * - Level 4+: Unlocks voice elemental infusions (Fire ignites +20% dmg, Frost slows + longer reach, Lightning +40% dmg). No automatic passive ignition (`ignitesOnHit = false`).
  * - Level 6: Second sword in left hand (`dualWield = true`), swing cooldown 0.7s, no stun (`stunsOnHitSec = 0`).
  */
 export function calculateArcaneSwordStats(
@@ -3188,7 +3293,7 @@ export function calculateArcaneSwordStats(
     cooldownSec,
     swingCooldownSec,
     range: ARCANE_SWORD_RANGE,
-    ignitesOnHit: clampedLevel >= 4,
+    ignitesOnHit: false,
     stunsOnHitSec,
     stunDurationSec: stunsOnHitSec,
     dualWield,

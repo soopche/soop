@@ -24,10 +24,35 @@ import {
   CAMPFIRE_HP_REGEN_PER_SEC,
   CAMPFIRE_MP_REGEN_MULTIPLIER,
   CAMPFIRE_TELEPORT_COOLDOWN_SEC,
+  BED_INTERACT_RADIUS,
+  BED_SLEEP_REGEN_MULTIPLIER,
+  DOWNED_DURATION_SEC,
+  REVIVE_HOLD_DURATION_SEC,
+  REVIVE_ALLY_MANA_COST,
+  REVIVE_RADIUS_M,
+  RESPAWN_DEBUFF_DURATION_SEC,
+  RESPAWN_DEBUFF_SPEED_FACTOR,
+  RESPAWN_DEBUFF_SLEEP_DRAIN_MULT,
+  getSpellCooldownForLevel,
   calculateElementalAllyStats,
   calculateExplosiveBarrelDamage,
   calculateInfusedSwordSlashDamage,
   SwordElementId,
+  DASH_DISTANCE_M,
+  DASH_COOLDOWN_SEC,
+  DASH_DURATION_SEC,
+  DASH_IFRAME_SEC,
+  formatKeyCodeLabel,
+  EliteAffixId,
+  ELITE_AFFIX_IDS,
+  ELITE_AFFIX_DEFS,
+  ELITE_SPAWN_CHANCE,
+  ELITE_EXPLOSIVE_DELAY_SEC,
+  ELITE_EXPLOSIVE_RADIUS_M,
+  ELITE_EXPLOSIVE_DAMAGE,
+  ELITE_ARTIFACT_DROP_CHANCE,
+  RARE_UPGRADE_REAGENTS,
+  TROPHY_UPGRADE_REAGENTS,
   countWallsSurroundingCampfire,
   findAimedWoodenWall,
   getCampfireEffectiveRegen,
@@ -266,6 +291,25 @@ export interface HudSnapshot {
     element: SwordElementId | null;
   } | null;
   playerFearTimeLeft: number;
+  respawnWeaknessTimeLeft: number;
+  dashCooldown: number;
+  healFeedback?: {
+    amount: number;
+    prevHpRatio: number;
+    remainingMs: number;
+  } | null;
+  hasBed: boolean;
+  hasCampfire: boolean;
+  isSleepingOnBed: boolean;
+  downedState: {
+    remainingSec: number;
+    totalSec: number;
+  } | null;
+  reviveProgress: {
+    targetName: string;
+    progress: number;
+    total: number;
+  } | null;
   testInvulnerable?: boolean;
   spellCooldowns: Record<SpellId, number>;
   openChestPreview: {
@@ -326,6 +370,7 @@ export interface RemotePlayerState {
   level: number;
   staffId: string;
   shieldActive: boolean;
+  isDowned?: boolean;
   wins: number;
 }
 
@@ -337,6 +382,7 @@ export interface WorldCallbacks {
     chest: LabyrinthChestSpec,
     contents: { reagents: Array<{ id: ReagentId; count: number }>; artifactId: ArtifactId | null }
   ) => void;
+  onEliteArtifactDrop?: (artifactId: ArtifactId, enemyName: string) => void;
   onQuestEvent: (eventType: QuestEventType, amount?: number) => void;
   onXpGain: (xp: number) => void;
   onPetTamedOrUpgraded: (species: TameableSpeciesId, level: number) => void;
@@ -353,9 +399,13 @@ export interface WorldCallbacks {
     hp: number;
     maxHp: number;
     shieldActive: boolean;
+    isDowned?: boolean;
   }) => void;
   onMultiplayerHit?: (targetId: string, damage: number) => void;
   onMultiplayerHeal?: (targetId: string, healAmount: number) => void;
+  onMultiplayerRevive?: (targetId: string) => void;
+  onReviveBlockedToast?: (message: string) => void;
+  getSpellLevel?: (spellId: SpellId) => number;
   onMultiplayerEnemyHit?: (payload: {
     hitId: string;
     enemyId: string;
@@ -408,6 +458,7 @@ export interface SharedWorldEventPayload {
     | 'prop_sync'
     | 'campfire_place'
     | 'campfire_light'
+    | 'bed_place'
     | 'wall_place'
     | 'wall_dismantle'
     | 'rune_button'
@@ -602,12 +653,15 @@ interface EnemyActor {
   frostWindCooldown?: number;
   stage0Behavior?: Stage0TrainingBehavior;
   stage0Phase?: 1 | 2 | 3 | 4;
+  isElite?: boolean;
+  eliteAffix?: EliteAffixId | null;
 }
 
 interface SpellProjectile {
   active: boolean;
   spellId: SpellId;
   casterId: string;
+  sourceEnemyId?: string;
   mesh: THREE.Object3D;
   position: THREE.Vector3;
   velocity: THREE.Vector3;
@@ -929,6 +983,54 @@ export class ArcaneWorldEngine {
   public enemiesDefeated = 0;
   private waveSpawnTimer = 0;
 
+  // HP Bar Heal Feedback (3s highlight on Heal / Health Potion / Ally Heal — never passive regen)
+  private lastHealFeedback: {
+    amount: number;
+    prevHpRatio: number;
+    expiresAtMs: number;
+  } | null = null;
+
+  // Craftable Bed & Sleep Mechanic (max 1 bed, +50% HP/MP regen while sleeping, 100% respawn checkpoint)
+  public playerBed: {
+    id: string;
+    mesh: THREE.Group;
+    position: THREE.Vector3;
+    rotY: number;
+  } | null = null;
+  public isSleepingOnBed = false;
+
+  // Co-op Downed (25s bleedout) & Ally Revive (hold [E] 2.5s, 15 MP, Heal off CD)
+  public isDowned = false;
+  public downedRemainingSec = 0;
+  private postReviveInvulnTimer = 0;
+  private reviveHoldTargetId: string | null = null;
+  private reviveHoldProgress = 0;
+  private reviveBlockedToastCooldown = 0;
+  private mobileHoldInteract = false;
+
+  // Magic Dash / Dodge ([Q]) state (pre-allocated scratch direction, zero per-frame allocations)
+  public dashCooldown = 0;
+  private dashTimer = 0;
+  private dashInvulnTimer = 0;
+  private readonly dashDir = new THREE.Vector3(0, 0, -1);
+
+  // Shared Elite Mob visual assets (1 shared ring geo + 4 flat MeshBasicMaterials, NO PointLights/shadows)
+  private eliteRingGeo: THREE.RingGeometry | null = null;
+  private eliteRingMats: Record<EliteAffixId, THREE.MeshBasicMaterial> | null = null;
+  private eliteExplosionRingGeo: THREE.RingGeometry | null = null;
+  private eliteExplosionFillGeo: THREE.CircleGeometry | null = null;
+  private eliteExplosionRingMat: THREE.MeshBasicMaterial | null = null;
+  private eliteExplosionFillMat: THREE.MeshBasicMaterial | null = null;
+  private eliteExplosions: Array<{
+    x: number;
+    z: number;
+    timer: number;
+    maxTimer: number;
+    group: THREE.Group;
+    ringMesh: THREE.Mesh;
+    fillMesh: THREE.Mesh;
+  }> = [];
+
   // Labyrinth Goal & Walls
   private labyrinthStartX = -40;
   private labyrinthStartZ = 92;
@@ -985,6 +1087,7 @@ export class ArcaneWorldEngine {
   public simplifiedGraphics = false;
   public graphicsQuality: GraphicsQuality = 'high';
   public controlScheme: ControlSchemeId = 'alternative';
+  private interactKeyCode = 'KeyE';
   private radarEnabled = true;
   public tookDamageThisStage = false;
   private hemiLightRef: THREE.HemisphereLight | null = null;
@@ -1068,6 +1171,7 @@ export class ArcaneWorldEngine {
   private playerSpeedBuffTimer = 0;
   private playerSlowTimer = 0;
   private playerMudBallSlowTimer = 0;
+  private respawnWeaknessTimer = 0;
   private playerFearTimer = 0;
   private playerFearImmunityTimer = 0;
   private activeWingardiumLevel = 1;
@@ -1211,6 +1315,59 @@ export class ArcaneWorldEngine {
     // Pre-create & cache super-low-poly loot & ambient critter geometries and materials once for maximum FPS
     this.lootAssetCache = createLootAssetCache();
     this.critterAssetCache = createCritterAssetCache();
+
+    // Pre-create shared flat unlit Elite Mob rings & Explosive Death warning assets (NO PointLight, NO shadow)
+    this.eliteRingGeo = new THREE.RingGeometry(0.95, 1.25, 16);
+    this.eliteRingMats = {
+      swift: new THREE.MeshBasicMaterial({
+        color: ELITE_AFFIX_DEFS.swift.ringColorInt,
+        transparent: true,
+        opacity: 0.82,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+      }),
+      vampiric: new THREE.MeshBasicMaterial({
+        color: ELITE_AFFIX_DEFS.vampiric.ringColorInt,
+        transparent: true,
+        opacity: 0.82,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+      }),
+      explosive: new THREE.MeshBasicMaterial({
+        color: ELITE_AFFIX_DEFS.explosive.ringColorInt,
+        transparent: true,
+        opacity: 0.82,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+      }),
+      stone: new THREE.MeshBasicMaterial({
+        color: ELITE_AFFIX_DEFS.stone.ringColorInt,
+        transparent: true,
+        opacity: 0.82,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+      }),
+    };
+    this.eliteExplosionRingGeo = new THREE.RingGeometry(
+      ELITE_EXPLOSIVE_RADIUS_M - 0.35,
+      ELITE_EXPLOSIVE_RADIUS_M,
+      24
+    );
+    this.eliteExplosionFillGeo = new THREE.CircleGeometry(ELITE_EXPLOSIVE_RADIUS_M, 24);
+    this.eliteExplosionRingMat = new THREE.MeshBasicMaterial({
+      color: 0xf97316,
+      transparent: true,
+      opacity: 0.88,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+    });
+    this.eliteExplosionFillMat = new THREE.MeshBasicMaterial({
+      color: 0xea580c,
+      transparent: true,
+      opacity: 0.24,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+    });
   }
 
   public setSimplifiedGraphics(enabled: boolean) {
@@ -1219,6 +1376,12 @@ export class ArcaneWorldEngine {
 
   public setControlScheme(scheme: ControlSchemeId) {
     this.controlScheme = scheme;
+  }
+
+  public setInteractKeyCode(code: string) {
+    const clean = typeof code === 'string' && code.trim().length > 0 ? code.trim() : 'KeyE';
+    this.interactKeyCode = clean;
+    this.pushHudSnapshot();
   }
 
   public setTouchMoveVector(x: number, z: number) {
@@ -1615,7 +1778,8 @@ export class ArcaneWorldEngine {
       if (
         child.userData?.sharedLootAsset ||
         child.userData?.sharedSkyAsset ||
-        child.userData?.sharedCritterAsset
+        child.userData?.sharedCritterAsset ||
+        child.userData?.sharedEliteAsset
       ) {
         return;
       }
@@ -1700,6 +1864,15 @@ export class ArcaneWorldEngine {
     this.runeGates = [];
     this.runeButtons = [];
     this.campfires = [];
+    this.playerBed = null;
+    this.isSleepingOnBed = false;
+    this.isDowned = false;
+    this.downedRemainingSec = 0;
+    this.postReviveInvulnTimer = 0;
+    this.reviveHoldTargetId = null;
+    this.reviveHoldProgress = 0;
+    this.reviveBlockedToastCooldown = 0;
+    this.mobileHoldInteract = false;
     this.builtWalls = [];
     this.waterLakes = [];
     this.snowPatches = [];
@@ -1712,8 +1885,14 @@ export class ArcaneWorldEngine {
     this.playerSpeedBuffTimer = 0;
     this.playerSlowTimer = 0;
     this.playerMudBallSlowTimer = 0;
+    this.respawnWeaknessTimer = 0;
     this.playerFearTimer = 0;
     this.playerFearImmunityTimer = 0;
+    this.lastHealFeedback = null;
+    this.dashCooldown = 0;
+    this.dashTimer = 0;
+    this.dashInvulnTimer = 0;
+    this.eliteExplosions = [];
     this.tookDamageThisStage = false;
     this.labyrinthWalls = [];
     this.labyrinthTorchPositions = [];
@@ -3113,30 +3292,34 @@ export class ArcaneWorldEngine {
     const guardGem = new THREE.Mesh(new THREE.OctahedronGeometry(0.038, 0), bladeCoreMat);
     guardGem.position.set(0, 0.145, 0.022);
 
-    // Long Radiant Arcane Broadsword Blade extending upward along +Y
+    // Long Radiant Arcane Broadsword Blade extending upward along +Y (inside bladeScaleGroup at y=0.14 so Frost elongates blade cleanly without stretching hilt)
+    const bladeScaleGroup = new THREE.Group();
+    bladeScaleGroup.position.set(0, 0.14, 0);
+
     const bladeLength = 0.72;
     const bladeGeo = new THREE.BoxGeometry(0.068, bladeLength, 0.018);
     const blade = new THREE.Mesh(bladeGeo, bladeCoreMat);
-    blade.position.set(0, 0.16 + bladeLength * 0.5, 0);
+    blade.position.set(0, 0.02 + bladeLength * 0.5, 0);
 
     const fullerGeo = new THREE.BoxGeometry(0.024, bladeLength * 0.86, 0.024);
     const fuller = new THREE.Mesh(fullerGeo, goldGuardMat);
-    fuller.position.set(0, 0.16 + bladeLength * 0.45, 0);
+    fuller.position.set(0, 0.02 + bladeLength * 0.45, 0);
 
     const tipGeo = new THREE.ConeGeometry(0.048, 0.18, 4);
     tipGeo.rotateY(Math.PI / 4);
     const bladeTip = new THREE.Mesh(tipGeo, bladeCoreMat);
-    bladeTip.position.set(0, 0.16 + bladeLength + 0.08, 0);
+    bladeTip.position.set(0, 0.02 + bladeLength + 0.08, 0);
     bladeTip.scale.set(1.0, 1.0, 0.35);
 
     const auraBlade = new THREE.Mesh(
       new THREE.BoxGeometry(0.098, bladeLength + 0.08, 0.028),
       bladeAuraMat
     );
-    auraBlade.position.set(0, 0.16 + bladeLength * 0.52, 0);
+    auraBlade.position.set(0, 0.02 + bladeLength * 0.52, 0);
 
     // === 1. FIRE OVERLAY (jagged low-poly orange/yellow flame fins + charred core accents + 4 floating ember octahedra) ===
     const fireOverlay = new THREE.Group();
+    fireOverlay.position.y = -0.14;
     fireOverlay.visible = false;
     const fireOuterMat = new THREE.MeshStandardMaterial({
       color: 0xff6b00,
@@ -3212,6 +3395,7 @@ export class ArcaneWorldEngine {
 
     // === 2. FROST OVERLAY (angular faceted cyan/white crystal spikes + 4 small floating frost shards) ===
     const frostOverlay = new THREE.Group();
+    frostOverlay.position.y = -0.14;
     frostOverlay.visible = false;
     const frostCyanMat = new THREE.MeshStandardMaterial({
       color: 0x38bdf8,
@@ -3275,6 +3459,7 @@ export class ArcaneWorldEngine {
 
     // === 3. LIGHTNING OVERLAY (jagged bright yellow-white low-poly zigzag bolts wrapping around the blade + 4 tiny electric spark octahedra) ===
     const lightningOverlay = new THREE.Group();
+    lightningOverlay.position.y = -0.14;
     lightningOverlay.visible = false;
     const lightningBoltMat = new THREE.MeshStandardMaterial({
       color: 0xfef08a,
@@ -3344,13 +3529,7 @@ export class ArcaneWorldEngine {
       lightningOverlay.add(spark);
     }
 
-    swordPivot.add(
-      grip,
-      pommel,
-      crossguard,
-      guardWingL,
-      guardWingR,
-      guardGem,
+    bladeScaleGroup.add(
       blade,
       fuller,
       bladeTip,
@@ -3360,9 +3539,20 @@ export class ArcaneWorldEngine {
       lightningOverlay
     );
 
+    swordPivot.add(
+      grip,
+      pommel,
+      crossguard,
+      guardWingL,
+      guardWingR,
+      guardGem,
+      bladeScaleGroup
+    );
+
     swordGroup.userData = {
       bladeCoreMat,
       bladeAuraMat,
+      bladeScaleGroup,
       fireOverlay,
       frostOverlay,
       lightningOverlay,
@@ -3405,14 +3595,21 @@ export class ArcaneWorldEngine {
 
     for (const grp of groups) {
       if (!grp || !grp.userData) continue;
-      const { bladeCoreMat, bladeAuraMat, fireOverlay, frostOverlay, lightningOverlay } =
-        grp.userData as {
-          bladeCoreMat?: THREE.MeshStandardMaterial;
-          bladeAuraMat?: THREE.MeshBasicMaterial;
-          fireOverlay?: THREE.Group;
-          frostOverlay?: THREE.Group;
-          lightningOverlay?: THREE.Group;
-        };
+      const {
+        bladeCoreMat,
+        bladeAuraMat,
+        bladeScaleGroup,
+        fireOverlay,
+        frostOverlay,
+        lightningOverlay,
+      } = grp.userData as {
+        bladeCoreMat?: THREE.MeshStandardMaterial;
+        bladeAuraMat?: THREE.MeshBasicMaterial;
+        bladeScaleGroup?: THREE.Group;
+        fireOverlay?: THREE.Group;
+        frostOverlay?: THREE.Group;
+        lightningOverlay?: THREE.Group;
+      };
       if (bladeCoreMat) {
         bladeCoreMat.color.setHex(coreColor);
         bladeCoreMat.emissive.setHex(coreEmissive);
@@ -3421,6 +3618,9 @@ export class ArcaneWorldEngine {
       if (bladeAuraMat) {
         bladeAuraMat.color.setHex(auraColor);
         bladeAuraMat.opacity = auraOpacity;
+      }
+      if (bladeScaleGroup) {
+        bladeScaleGroup.scale.y = element === 'frost' ? 1.32 : 1.0;
       }
       if (fireOverlay) fireOverlay.visible = element === 'fire';
       if (frostOverlay) frostOverlay.visible = element === 'frost';
@@ -3461,7 +3661,7 @@ export class ArcaneWorldEngine {
       this.spawnParticles(burstPos, 0xe0f2fe, 6, 2.8);
       audioEngine.playSpellCast('glacius', 95);
       this.lastCastBanner = {
-        spellName: '❄️ Меч усилен Морозом! (замедление врагов)',
+        spellName: '❄️ Меч усилен Морозом! (замедление и +2.5м дальность)',
         qualityPercent: 100,
         damage: this.activeArcaneSword.slashDamage,
         detail: '',
@@ -3600,8 +3800,11 @@ export class ArcaneWorldEngine {
    *   swiping left (`dir = -1`) strikes with the left hand, and deals damage every 0.7s (`ARCANE_SWORD_LV6_SWING_COOLDOWN_SEC = 0.7`)!
    */
   public swingArcaneSword(dir: -1 | 1): boolean {
-    if (!this.activeArcaneSword || this.activeArcaneSword.remainingSec <= 0) {
+    if (this.isDowned || !this.activeArcaneSword || this.activeArcaneSword.remainingSec <= 0) {
       return false;
+    }
+    if (this.isSleepingOnBed) {
+      this.isSleepingOnBed = false;
     }
     const isDual = this.activeArcaneSword.dualWield;
     const activeHand: 'left' | 'right' = isDual && dir < 0 ? 'left' : 'right';
@@ -3624,6 +3827,7 @@ export class ArcaneWorldEngine {
     flatFwd.normalize();
 
     const element = this.activeArcaneSword.element;
+    const slashRange = element === 'frost' ? ARCANE_SWORD_RANGE + 2.5 : ARCANE_SWORD_RANGE;
     const slashPos = _v1.copy(this.camera.position).addScaledVector(_forward, 1.85);
     if (element === 'fire') {
       this.spawnParticles(slashPos, 0xff6b00, 22, 6.5);
@@ -3636,9 +3840,6 @@ export class ArcaneWorldEngine {
       this.spawnParticles(slashPos, 0x818cf8, 12, 6.0);
     } else {
       this.spawnParticles(slashPos, 0x38bdf8, 22, 6.5);
-      if (this.activeArcaneSword.ignitesOnHit) {
-        this.spawnParticles(slashPos, 0xf97316, 14, 5.5);
-      }
     }
 
     const hitColorHex =
@@ -3658,7 +3859,7 @@ export class ArcaneWorldEngine {
       const dx = enemy.position.x - this.playerPos.x;
       const dz = enemy.position.z - this.playerPos.z;
       const dist = Math.hypot(dx, dz);
-      if (dist <= ARCANE_SWORD_RANGE) {
+      if (dist <= slashRange) {
         const toEnemy = _v3.set(dx, 0, dz).normalize();
         const dot = toEnemy.dot(flatFwd);
         if (dot >= 0.25 || dist <= 2.4) {
@@ -3672,8 +3873,6 @@ export class ArcaneWorldEngine {
           } else if (element === 'lightning') {
             this.spawnParticles(_v4.copy(enemy.position).setY(1.2), 0xfacc15, 14, 6.5);
             this.spawnParticles(_v4.copy(enemy.position).setY(1.2), 0x60a5fa, 8, 5.5);
-          } else if (this.activeArcaneSword.ignitesOnHit) {
-            enemy.burnTimer = Math.max(enemy.burnTimer, 3.0);
           }
           this.damageEnemy(enemy, dmg, knock, hitColorHex, false, 'arcane_sword');
           hitCount++;
@@ -3688,7 +3887,7 @@ export class ArcaneWorldEngine {
       const dz = critter.position.z - this.playerPos.z;
       const dist = Math.hypot(dx, dz);
       const dy = Math.abs(critter.position.y - this.camera.position.y);
-      if (dist <= ARCANE_SWORD_RANGE + 0.6 && dy <= 2.6) {
+      if (dist <= slashRange + 0.6 && dy <= 2.6) {
         const toCritter = _v3.set(dx, 0, dz);
         if (toCritter.lengthSq() > 0.0001) toCritter.normalize();
         const dot = toCritter.dot(flatFwd);
@@ -3703,9 +3902,7 @@ export class ArcaneWorldEngine {
     for (const btn of this.runeButtons) {
       if (btn.activated) continue;
       if (btn.position.distanceTo(slashPos) < 2.2) {
-        const matchesFire =
-          (element === 'fire' || this.activeArcaneSword.ignitesOnHit) &&
-          btn.spec.requiredSpellId === 'incendio';
+        const matchesFire = element === 'fire' && btn.spec.requiredSpellId === 'incendio';
         const matchesFrost = element === 'frost' && btn.spec.requiredSpellId === 'glacius';
         const matchesLightning =
           element === 'lightning' && btn.spec.requiredSpellId === 'expelliarmus';
@@ -3730,8 +3927,6 @@ export class ArcaneWorldEngine {
           ? ' ❄️ + Замедление!'
           : element === 'lightning'
           ? ' ⚡ +40% Молния!'
-          : this.activeArcaneSword.ignitesOnHit
-          ? ' + Поджог!'
           : '';
       const bannerColor =
         element === 'fire'
@@ -3804,6 +3999,7 @@ export class ArcaneWorldEngine {
     if (this.testInvulnerable) {
       this.hp = this.maxHp;
       this.playerSlowTimer = 0;
+      this.respawnWeaknessTimer = 0;
       this.playerFearTimer = 0;
       this.playerFearImmunityTimer = 0;
       this.playerBurnTimer = 0;
@@ -6029,6 +6225,154 @@ export class ArcaneWorldEngine {
   }
 
   /**
+   * Places a compact low-poly Wooden Bed (`Кровать`) 2.2m ahead of the player (max 1 bed; replaces previous).
+   * Zero PointLights, castShadow = false, flatShading: true for Android 60 FPS budget.
+   */
+  public placeBed(
+    customPos?: THREE.Vector3,
+    customRotY?: number,
+    customId?: string,
+    fromRemote = false
+  ): { id: string; mesh: THREE.Group; position: THREE.Vector3; rotY: number } {
+    if (this.playerBed) {
+      this.spawnParticles(_v1.copy(this.playerBed.position).setY(0.5), 0x94a3b8, 14, 3.6);
+      this.worldContentGroup.remove(this.playerBed.mesh);
+      this.disposeHierarchy(this.playerBed.mesh);
+      this.playerBed = null;
+      this.isSleepingOnBed = false;
+    }
+
+    _forward.set(-Math.sin(this.yaw), 0, -Math.cos(this.yaw)).normalize();
+    const pos = customPos
+      ? customPos.clone()
+      : this.playerPos.clone().addScaledVector(_forward, 2.2);
+    pos.y = 0;
+    if (this.mapMode === 'labyrinth' && !customPos) {
+      this.resolveLabyrinthCollisions(pos);
+    }
+    const rotY = typeof customRotY === 'number' ? customRotY : this.yaw;
+
+    const group = new THREE.Group();
+    group.position.copy(pos);
+    group.rotation.y = rotY;
+
+    const woodDarkMat = new THREE.MeshStandardMaterial({
+      color: 0x5c3a21,
+      roughness: 0.85,
+      flatShading: true,
+    });
+    const woodFrameMat = new THREE.MeshStandardMaterial({
+      color: 0x78350f,
+      roughness: 0.82,
+      flatShading: true,
+    });
+    const blanketMat = new THREE.MeshStandardMaterial({
+      color: 0x1e3a8a,
+      roughness: 0.9,
+      flatShading: true,
+    });
+    const trimMat = new THREE.MeshStandardMaterial({
+      color: 0x3b82f6,
+      roughness: 0.85,
+      flatShading: true,
+    });
+    const pillowMat = new THREE.MeshStandardMaterial({
+      color: 0xe2e8f0,
+      roughness: 0.92,
+      flatShading: true,
+    });
+
+    // 4 low-poly wooden legs
+    const legGeo = new THREE.BoxGeometry(0.11, 0.34, 0.11);
+    const legOffsets: Array<[number, number]> = [
+      [-0.52, -0.94],
+      [0.52, -0.94],
+      [-0.52, 0.94],
+      [0.52, 0.94],
+    ];
+    for (const [lx, lz] of legOffsets) {
+      const leg = new THREE.Mesh(legGeo, woodDarkMat);
+      leg.position.set(lx, 0.17, lz);
+      leg.castShadow = false;
+      leg.receiveShadow = false;
+      group.add(leg);
+    }
+
+    // Wooden bed frame base
+    const frame = new THREE.Mesh(new THREE.BoxGeometry(1.2, 0.16, 2.08), woodFrameMat);
+    frame.position.set(0, 0.34, 0);
+    frame.castShadow = false;
+    frame.receiveShadow = false;
+    group.add(frame);
+
+    // Headboard & footboard
+    const headboard = new THREE.Mesh(new THREE.BoxGeometry(1.24, 0.56, 0.12), woodDarkMat);
+    headboard.position.set(0, 0.58, -1.0);
+    headboard.castShadow = false;
+    headboard.receiveShadow = false;
+    group.add(headboard);
+
+    const footboard = new THREE.Mesh(new THREE.BoxGeometry(1.24, 0.3, 0.1), woodDarkMat);
+    footboard.position.set(0, 0.45, 1.0);
+    footboard.castShadow = false;
+    footboard.receiveShadow = false;
+    group.add(footboard);
+
+    // Mattress underlayer
+    const mattress = new THREE.Mesh(new THREE.BoxGeometry(1.1, 0.14, 1.9), pillowMat);
+    mattress.position.set(0, 0.48, 0);
+    mattress.castShadow = false;
+    mattress.receiveShadow = false;
+    group.add(mattress);
+
+    // Dark-blue blanket covering lower 72% of bed + fold trim
+    const blanket = new THREE.Mesh(new THREE.BoxGeometry(1.14, 0.15, 1.38), blanketMat);
+    blanket.position.set(0, 0.52, 0.28);
+    blanket.castShadow = false;
+    blanket.receiveShadow = false;
+    group.add(blanket);
+
+    const foldTrim = new THREE.Mesh(new THREE.BoxGeometry(1.15, 0.08, 0.16), trimMat);
+    foldTrim.position.set(0, 0.57, -0.36);
+    foldTrim.castShadow = false;
+    foldTrim.receiveShadow = false;
+    group.add(foldTrim);
+
+    // Pale pillow near headboard
+    const pillow = new THREE.Mesh(new THREE.BoxGeometry(0.84, 0.16, 0.38), pillowMat);
+    pillow.position.set(0, 0.61, -0.68);
+    pillow.rotation.x = 0.1;
+    pillow.castShadow = false;
+    pillow.receiveShadow = false;
+    group.add(pillow);
+
+    this.worldContentGroup.add(group);
+
+    const bedId =
+      customId || `bed_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    this.playerBed = {
+      id: bedId,
+      mesh: group,
+      position: pos,
+      rotY,
+    };
+
+    this.spawnParticles(_v1.copy(pos).setY(0.5), 0x3b82f6, 14, 3.6);
+    if (!fromRemote) {
+      this.emitWorldEvent({
+        kind: 'bed_place',
+        stage: this.labyrinthStage,
+        targetId: bedId,
+        x: Number(pos.x.toFixed(2)),
+        z: Number(pos.z.toFixed(2)),
+        rotY: Number(rotY.toFixed(2)),
+      });
+    }
+    this.pushHudSnapshot();
+    return this.playerBed;
+  }
+
+  /**
    * Ignites an unlit Campfire when hit by the Fire spell (`Огонь` / `incendio`)!
    */
   public igniteCampfire(campfire: CampfireActor, fromRemote = false) {
@@ -6410,12 +6754,34 @@ export class ArcaneWorldEngine {
     return removed;
   }
 
+  private recordHealFeedback(prevHp: number, actualHealed: number) {
+    const rounded = Math.round(actualHealed);
+    if (rounded <= 0) return;
+    const now = performance.now();
+    const prevRatio = this.maxHp > 0 ? Math.max(0, Math.min(1, prevHp / this.maxHp)) : 0;
+    if (this.lastHealFeedback && this.lastHealFeedback.expiresAtMs > now) {
+      this.lastHealFeedback = {
+        amount: this.lastHealFeedback.amount + rounded,
+        prevHpRatio: Math.min(this.lastHealFeedback.prevHpRatio, prevRatio),
+        expiresAtMs: now + 3000,
+      };
+    } else {
+      this.lastHealFeedback = {
+        amount: rounded,
+        prevHpRatio: prevRatio,
+        expiresAtMs: now + 3000,
+      };
+    }
+  }
+
   /**
    * Drinks a crafted Health or Mana Potion (`10..50` HP or MP).
    */
   public applyCraftedPotion(potion: CraftedPotionItem): boolean {
     if (potion.kind === 'health') {
+      const prevHp = this.hp;
       this.hp = Math.min(this.maxHp, this.hp + potion.restoreAmount);
+      this.recordHealFeedback(prevHp, this.hp - prevHp);
       this.spawnParticles(_v1.copy(this.playerPos).setY(1.2), 0x22c55e, 22, 4.5);
     } else {
       this.mp = Math.min(this.maxMp, this.mp + potion.restoreAmount);
@@ -9579,7 +9945,8 @@ export class ArcaneWorldEngine {
     pos: THREE.Vector3,
     idx: number,
     waveNum: number,
-    customId?: string
+    customId?: string,
+    forceEliteAffix?: EliteAffixId
   ): EnemyActor {
     const nameMap: Record<EnemyActor['archetype'], string> = {
       rat_swarmer: 'Крыса Теней',
@@ -9664,7 +10031,25 @@ export class ArcaneWorldEngine {
       this.labyrinthMultiplayerMode,
       this.mapMode === 'labyrinth'
     );
-    const maxHp = scaledStats.maxHp;
+
+    // Roll ~1/9 regular non-boss, non-totem, non-Stage-0 mobs as Elite with a random affix
+    const canBeElite =
+      !arch.startsWith('boss_') &&
+      !(this.mapMode === 'labyrinth' && this.labyrinthStage === 0);
+    const eliteAffix: EliteAffixId | null =
+      forceEliteAffix ??
+      (canBeElite && Math.random() < ELITE_SPAWN_CHANCE
+        ? ELITE_AFFIX_IDS[Math.floor(Math.random() * ELITE_AFFIX_IDS.length)]
+        : null);
+    const isElite = eliteAffix !== null;
+
+    const maxHp =
+      eliteAffix === 'stone'
+        ? Math.round(scaledStats.maxHp * 1.5)
+        : scaledStats.maxHp;
+    const displayName = isElite
+      ? `[Элита] ${ELITE_AFFIX_DEFS[eliteAffix].prefix} ${nameMap[arch]}`
+      : nameMap[arch];
 
     const {
       group,
@@ -9675,14 +10060,27 @@ export class ArcaneWorldEngine {
       hpBarCanvas,
       hpBarTexture,
       animParts,
-    } = this.createEnemyMesh(arch, nameMap[arch]);
+    } = this.createEnemyMesh(arch, displayName);
+    if (isElite) {
+      group.scale.multiplyScalar(1.25);
+      if (this.eliteRingGeo && this.eliteRingMats) {
+        const ring = new THREE.Mesh(this.eliteRingGeo, this.eliteRingMats[eliteAffix]);
+        ring.rotation.x = -Math.PI / 2;
+        ring.position.y = 0.04;
+        ring.renderOrder = 2;
+        ring.castShadow = false;
+        ring.receiveShadow = false;
+        ring.userData.sharedEliteAsset = true;
+        group.add(ring);
+      }
+    }
     const spawnPos = pos.clone();
     if (this.mapMode === 'labyrinth') {
       this.resolveLabyrinthCollisions(spawnPos, 0.85);
     }
     spawnPos.y = flyHeight;
     group.position.copy(spawnPos);
-    this.drawEnemyHpBarCanvas(hpBarCanvas, hpBarTexture, nameMap[arch], maxHp, maxHp);
+    this.drawEnemyHpBarCanvas(hpBarCanvas, hpBarTexture, displayName, maxHp, maxHp);
     this.worldContentGroup.add(group);
 
     const speedScale = this.mapMode === 'labyrinth' ? 0.68 : 1.0;
@@ -9737,7 +10135,7 @@ export class ArcaneWorldEngine {
           idx,
           this.mapMode === 'arena'
         ),
-      name: nameMap[arch],
+      name: displayName,
       archetype: arch,
       isFlying,
       flyHeight,
@@ -9757,7 +10155,8 @@ export class ArcaneWorldEngine {
         baseSpeed *
         speedScale *
         getDiabloDifficultyMultipliers(this.difficultyTier, this.labyrinthStage)
-          .moveSpeedMultiplier,
+          .moveSpeedMultiplier *
+        (eliteAffix === 'swift' ? 1.32 : 1.0),
       homePosition: spawnPos.clone(),
       position: spawnPos.clone(),
       velocity: new THREE.Vector3(),
@@ -9798,6 +10197,8 @@ export class ArcaneWorldEngine {
       boulderCooldown: STONE_CRUSHER_BOULDER_COOLDOWN_SEC,
       fearCooldown: BEAR_FEAR_INITIAL_COOLDOWN_SEC,
       hasSplitWorm: false,
+      isElite,
+      eliteAffix,
     };
     this.enemies.push(actor);
     return actor;
@@ -9841,6 +10242,7 @@ export class ArcaneWorldEngine {
     this.score = 0;
     this.wave = 1;
     this.enemiesDefeated = 0;
+    this.respawnWeaknessTimer = 0;
     this.loadMapMode(targetMapMode ?? this.mapMode, initialStage, false);
     this.setMode('playing');
     if (
@@ -10191,7 +10593,10 @@ export class ArcaneWorldEngine {
     origin: { x: number; y: number; z: number };
     direction: { x: number; y: number; z: number };
   } | null {
-    if (this.mode !== 'playing') return null;
+    if (this.mode !== 'playing' || this.isDowned) return null;
+    if (this.isSleepingOnBed) {
+      this.isSleepingOnBed = false;
+    }
 
     if (this.playerStunTimer > 0) {
       this.lastCastBanner = {
@@ -10517,7 +10922,9 @@ export class ArcaneWorldEngine {
           timestamp: performance.now(),
         };
       } else {
+        const prevHp = this.hp;
         this.hp = Math.min(this.maxHp, this.hp + healVal);
+        this.recordHealFeedback(prevHp, this.hp - prevHp);
         if (spellLevel >= 6) {
           this.playerBurnTimer = 0;
           this.playerStunTimer = 0;
@@ -10809,6 +11216,7 @@ export class ArcaneWorldEngine {
     projectileScale?: number;
     speedOverride?: number;
     casterId: string;
+    sourceEnemyId?: string;
     origin: THREE.Vector3;
     direction: THREE.Vector3;
     damage: number;
@@ -10957,6 +11365,7 @@ export class ArcaneWorldEngine {
       isArrow: opts.isArrow ?? false,
       isPetAttack: opts.isPetAttack ?? false,
       casterId: opts.casterId,
+      sourceEnemyId: opts.sourceEnemyId,
       mesh,
       position: opts.origin.clone(),
       velocity: opts.direction.clone().normalize().multiplyScalar(speed),
@@ -11742,8 +12151,43 @@ export class ArcaneWorldEngine {
     });
   }
 
+  public setMobileHoldInteract(held: boolean) {
+    this.mobileHoldInteract = held;
+  }
+
   public tryHarvestOrInteract(): boolean {
-    if (this.mode !== 'playing') return false;
+    if (this.mode !== 'playing' || this.isDowned) return false;
+
+    // 0a. If standing next to a downed co-op ally, holding [E] revives them (don't steal [E] for harvest/bed)
+    for (const entry of this.remoteMeshes.values()) {
+      if (entry.data.isDowned) {
+        const dAlly = Math.hypot(
+          entry.data.x - this.playerPos.x,
+          entry.data.z - this.playerPos.z
+        );
+        if (dAlly <= REVIVE_RADIUS_M) {
+          return true;
+        }
+      }
+    }
+
+    // 0b. Craftable Bed Sleep Toggle ([E] within BED_INTERACT_RADIUS)
+    if (this.playerBed) {
+      const dBed = Math.hypot(
+        this.playerBed.position.x - this.playerPos.x,
+        this.playerBed.position.z - this.playerPos.z
+      );
+      if (dBed <= BED_INTERACT_RADIUS) {
+        this.isSleepingOnBed = !this.isSleepingOnBed;
+        if (this.isSleepingOnBed) {
+          this.playerVel.set(0, 0, 0);
+          this.dashTimer = 0;
+          audioEngine.playSpellCast('vera_verto', 50);
+        }
+        this.pushHudSnapshot();
+        return true;
+      }
+    }
 
     // 0. Treasure Chest Interaction:
     // - Mobile: 1-tap instant open & loot within 4.8m (no 2-step preview modal)
@@ -11867,7 +12311,7 @@ export class ArcaneWorldEngine {
         this.drawEnemyHpBarCanvas(
           hpBarCanvas,
           hpBarTexture,
-          `🧙 ${p.name}`,
+          p.isDowned ? `⏳ [ПОВЕРЖЕН] ${p.name}` : `🧙 ${p.name}`,
           p.hp ?? 100,
           p.maxHp ?? 100
         );
@@ -11903,11 +12347,16 @@ export class ArcaneWorldEngine {
         entry.staffId = p.staffId;
       }
 
-      if (entry.data.hp !== p.hp || entry.data.maxHp !== p.maxHp || entry.data.name !== p.name) {
+      if (
+        entry.data.hp !== p.hp ||
+        entry.data.maxHp !== p.maxHp ||
+        entry.data.name !== p.name ||
+        Boolean(entry.data.isDowned) !== Boolean(p.isDowned)
+      ) {
         this.drawEnemyHpBarCanvas(
           entry.hpBarCanvas,
           entry.hpBarTexture,
-          `🧙 ${p.name}`,
+          p.isDowned ? `⏳ [ПОВЕРЖЕН] ${p.name}` : `🧙 ${p.name}`,
           p.hp ?? 100,
           p.maxHp ?? 100
         );
@@ -11916,7 +12365,9 @@ export class ArcaneWorldEngine {
       entry.data = p;
       entry.group.position.set(p.x, p.y, p.z);
       entry.group.rotation.y = p.rotY;
-      entry.shield.visible = p.shieldActive;
+      entry.bodyGroup.position.y = p.isDowned ? -0.58 : 0;
+      entry.bodyGroup.rotation.x = p.isDowned ? 0.55 : 0;
+      entry.shield.visible = !p.isDowned && p.shieldActive;
     }
 
     for (const [id, entry] of this.remoteMeshes.entries()) {
@@ -11929,7 +12380,17 @@ export class ArcaneWorldEngine {
   }
 
   public applyRemoteDamageToSelf(damage: number, blocked: boolean, attackerName?: string) {
-    if (this.mode !== 'playing' || this.testInvulnerable) return;
+    if (
+      this.mode !== 'playing' ||
+      this.testInvulnerable ||
+      this.isDowned ||
+      this.postReviveInvulnTimer > 0
+    ) {
+      return;
+    }
+    if (this.isSleepingOnBed) {
+      this.isSleepingOnBed = false;
+    }
     this.tookDamageThisStage = true;
     this.hp = Math.max(0, this.hp - damage);
     this.cameraTrauma = Math.min(1, this.cameraTrauma + (blocked ? 0.18 : 0.45));
@@ -11943,9 +12404,123 @@ export class ArcaneWorldEngine {
       timestamp: performance.now(),
     };
     if (this.hp <= 0) {
-      this.hp = this.maxHp;
+      if (this.mapMode === 'labyrinth' && this.labyrinthMultiplayerMode === 'shared') {
+        this.handlePlayerLethalDamage();
+      } else {
+        this.hp = this.maxHp;
+      }
     }
     this.pushHudSnapshot();
+  }
+
+  public giveUpDowned() {
+    if (!this.isDowned) return;
+    this.isDowned = false;
+    this.downedRemainingSec = 0;
+    this.reviveHoldTargetId = null;
+    this.reviveHoldProgress = 0;
+    this.mode = 'gameover';
+    audioEngine.playDefeatSting();
+    this.pushHudSnapshot();
+    this.callbacks.onGameOver(false, {
+      score: this.score,
+      wave: this.wave,
+      enemiesDefeated: this.enemiesDefeated,
+    });
+  }
+
+  public applyRemoteReviveFromAlly(reviverName: string) {
+    if (!this.isDowned && this.hp > 0) return;
+    this.recomputeMaxVitals();
+    const prevHp = this.hp;
+    this.isDowned = false;
+    this.downedRemainingSec = 0;
+    this.isSleepingOnBed = false;
+    this.mode = 'playing';
+    this.hp = Math.max(1, Math.round(this.maxHp * 0.4));
+    this.mp = Math.max(this.mp, Math.round(this.maxMp * 0.4));
+    this.postReviveInvulnTimer = 2.0;
+    this.playerBurnTimer = 0;
+    this.playerStunTimer = 0;
+    this.playerFearTimer = 0;
+    this.playerSlowTimer = 0;
+    this.playerMudBallSlowTimer = 0;
+    this.respawnWeaknessTimer = 0;
+    this.camera.position.set(this.playerPos.x, 1.72, this.playerPos.z);
+    this.recordHealFeedback(prevHp, this.hp - prevHp);
+    this.spawnParticles(_v2.copy(this.playerPos).setY(1.2), 0x22c55e, 34, 6.0);
+    audioEngine.playSpellCast('vera_verto', 95);
+    this.lastCastBanner = {
+      spellName: `💚 ${reviverName ? `«${reviverName}»` : 'Союзник'} поднял вас! (40% ОЗ/МП)`,
+      qualityPercent: 100,
+      damage: Math.round(this.hp),
+      detail: '',
+      color: '#22c55e',
+      timestamp: performance.now(),
+    };
+    if (this.callbacks.onMultiplayerMove) {
+      this.callbacks.onMultiplayerMove({
+        x: Number(this.playerPos.x.toFixed(2)),
+        y: 0,
+        z: Number(this.playerPos.z.toFixed(2)),
+        rotY: Number(this.yaw.toFixed(2)),
+        hp: Math.round(this.hp),
+        maxHp: Math.round(this.maxHp),
+        shieldActive: Boolean(this.heldProp),
+        isDowned: false,
+      });
+    }
+    this.pushHudSnapshot();
+  }
+
+  private hasLivingCoopAlly(): boolean {
+    if (this.mapMode !== 'labyrinth' || this.labyrinthMultiplayerMode !== 'shared') {
+      return false;
+    }
+    for (const entry of this.remoteMeshes.values()) {
+      if (!entry.data.isDowned && (entry.data.hp ?? 0) > 0) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private handlePlayerLethalDamage() {
+    if (this.hasLivingCoopAlly()) {
+      this.isDowned = true;
+      this.downedRemainingSec = DOWNED_DURATION_SEC;
+      this.hp = 0;
+      this.isSleepingOnBed = false;
+      this.campfireTeleportChannel = null;
+      this.playerVel.set(0, 0, 0);
+      this.dashTimer = 0;
+      if (this.activeArcaneSword) {
+        this.dismissArcaneSword();
+      }
+      this.camera.position.set(this.playerPos.x, 0.72, this.playerPos.z);
+      if (this.callbacks.onMultiplayerMove) {
+        this.callbacks.onMultiplayerMove({
+          x: Number(this.playerPos.x.toFixed(2)),
+          y: 0,
+          z: Number(this.playerPos.z.toFixed(2)),
+          rotY: Number(this.yaw.toFixed(2)),
+          hp: 0,
+          maxHp: Math.round(this.maxHp),
+          shieldActive: false,
+          isDowned: true,
+        });
+      }
+      this.pushHudSnapshot();
+      return;
+    }
+    this.mode = 'gameover';
+    audioEngine.playDefeatSting();
+    this.pushHudSnapshot();
+    this.callbacks.onGameOver(false, {
+      score: this.score,
+      wave: this.wave,
+      enemiesDefeated: this.enemiesDefeated,
+    });
   }
 
   public applyRemoteHealToSelf(healAmount: number, healerName?: string) {
@@ -11953,6 +12528,7 @@ export class ArcaneWorldEngine {
     const prevHp = this.hp;
     this.hp = Math.min(this.maxHp, this.hp + Math.max(1, Math.round(healAmount)));
     const gained = Math.max(0, Math.round(this.hp - prevHp));
+    this.recordHealFeedback(prevHp, this.hp - prevHp);
     this.spawnParticles(_v2.copy(this.playerPos).setY(1.2), 0x22c55e, 28, 5.5);
     audioEngine.playSpellCast('vera_verto', 75);
     this.lastCastBanner = {
@@ -11966,6 +12542,104 @@ export class ArcaneWorldEngine {
       timestamp: performance.now(),
     };
     this.pushHudSnapshot();
+  }
+
+  /**
+   * Triggers Magic Dash / Dodge ([Q]): 4m burst along current movement direction (fallback camera forward),
+   * 0.16s duration, 0.2s i-frames, 4.0s cooldown. Zero allocations.
+   */
+  public triggerPlayerDash(): boolean {
+    if (
+      this.mode !== 'playing' ||
+      this.isDowned ||
+      this.dashCooldown > 0 ||
+      this.playerStunTimer > 0 ||
+      this.playerFearTimer > 0
+    ) {
+      return false;
+    }
+    if (this.isSleepingOnBed) {
+      this.isSleepingOnBed = false;
+    }
+
+    let moveZ = 0;
+    let moveX = 0;
+    if (this.keysHeld.has('KeyW') || this.keysHeld.has('ArrowUp')) moveZ += 1;
+    if (this.keysHeld.has('KeyS') || this.keysHeld.has('ArrowDown')) moveZ -= 1;
+    if (this.keysHeld.has('KeyD') || this.keysHeld.has('ArrowRight')) moveX += 1;
+    if (this.keysHeld.has('KeyA') || this.keysHeld.has('ArrowLeft')) moveX -= 1;
+    moveX += this.touchMoveX;
+    moveZ += this.touchMoveZ;
+
+    _forward.set(-Math.sin(this.yaw), 0, -Math.cos(this.yaw)).normalize();
+    _right.set(Math.cos(this.yaw), 0, -Math.sin(this.yaw)).normalize();
+
+    if (Math.abs(moveZ) > 0.05 || Math.abs(moveX) > 0.05) {
+      this.dashDir.set(0, 0, 0).addScaledVector(_forward, moveZ).addScaledVector(_right, moveX);
+      if (this.dashDir.lengthSq() > 0.0001) {
+        this.dashDir.normalize();
+      } else {
+        this.dashDir.copy(_forward);
+      }
+    } else {
+      this.dashDir.copy(_forward);
+    }
+
+    this.dashTimer = DASH_DURATION_SEC;
+    this.dashCooldown = DASH_COOLDOWN_SEC;
+    this.dashInvulnTimer = DASH_IFRAME_SEC;
+    this.spawnParticles(_v1.copy(this.playerPos).setY(1.0), 0x38bdf8, 14, 5.2);
+    audioEngine.playSpellCast('wingardium', 80);
+    this.pushHudSnapshot();
+    return true;
+  }
+
+  private spawnEliteDeathExplosion(x: number, z: number) {
+    if (
+      !this.eliteExplosionRingGeo ||
+      !this.eliteExplosionFillGeo ||
+      !this.eliteExplosionRingMat ||
+      !this.eliteExplosionFillMat
+    ) {
+      return;
+    }
+    const group = new THREE.Group();
+    group.position.set(x, 0.06, z);
+
+    const ringMesh = new THREE.Mesh(this.eliteExplosionRingGeo, this.eliteExplosionRingMat);
+    ringMesh.rotation.x = -Math.PI / 2;
+    ringMesh.renderOrder = 3;
+    ringMesh.castShadow = false;
+    ringMesh.receiveShadow = false;
+    ringMesh.userData.sharedEliteAsset = true;
+
+    const fillMesh = new THREE.Mesh(this.eliteExplosionFillGeo, this.eliteExplosionFillMat);
+    fillMesh.rotation.x = -Math.PI / 2;
+    fillMesh.position.y = -0.01;
+    fillMesh.renderOrder = 2;
+    fillMesh.castShadow = false;
+    fillMesh.receiveShadow = false;
+    fillMesh.userData.sharedEliteAsset = true;
+
+    group.add(fillMesh, ringMesh);
+    this.worldContentGroup.add(group);
+    this.eliteExplosions.push({
+      x,
+      z,
+      timer: ELITE_EXPLOSIVE_DELAY_SEC,
+      maxTimer: ELITE_EXPLOSIVE_DELAY_SEC,
+      group,
+      ringMesh,
+      fillMesh,
+    });
+    this.lastCastBanner = {
+      spellName: '💥 Взрывная элита! Отойдите из оранжевого круга (1.5с)!',
+      qualityPercent: 100,
+      damage: ELITE_EXPLOSIVE_DAMAGE,
+      detail: '',
+      color: '#f97316',
+      timestamp: performance.now(),
+    };
   }
 
   public applyRemoteEnemyDamage(data: {
@@ -12723,6 +13397,11 @@ export class ArcaneWorldEngine {
       if (cf && !cf.isLit) {
         this.igniteCampfire(cf, true);
       }
+    } else if (ev.kind === 'bed_place') {
+      if (!this.playerBed || this.playerBed.id !== ev.targetId) {
+        const pos = new THREE.Vector3(ev.x ?? 0, 0, ev.z ?? 0);
+        this.placeBed(pos, ev.rotY ?? 0, ev.targetId, true);
+      }
     } else if (ev.kind === 'wall_place') {
       if (
         !this.builtWalls.some((w) => w.id === ev.targetId) &&
@@ -12750,23 +13429,68 @@ export class ArcaneWorldEngine {
   }
 
   /**
-   * Respawns the local player at the stage entrance or last lit campfire WITHOUT resetting
-   * shared enemies, chests, or player-built walls (used in Shared Co-op when allies are still alive).
+   * Respawns the local player WITHOUT resetting enemies, chests, or player-built walls:
+   * 1) Bed -> 100% HP & 100% MP at bed position
+   * 2) Campfire -> 40% HP & 40% MP at campfire
+   * 3) Map start -> 40% HP & 40% MP at stage entrance
    */
-  public respawnInPlaceWithoutReset() {
+  public respawnInPlaceWithoutReset(): { locationLabel: string; percentRestored: number } {
     this.recomputeMaxVitals();
-    this.hp = this.maxHp;
-    this.mp = this.maxMp;
-    const lastCampfire = this.campfires[this.campfires.length - 1];
-    if (lastCampfire) {
+    this.isDowned = false;
+    this.downedRemainingSec = 0;
+    this.isSleepingOnBed = false;
+    this.postReviveInvulnTimer = 1.5;
+    this.reviveHoldTargetId = null;
+    this.reviveHoldProgress = 0;
+    this.playerBurnTimer = 0;
+    this.playerStunTimer = 0;
+    this.playerFearTimer = 0;
+    this.playerSlowTimer = 0;
+    this.playerMudBallSlowTimer = 0;
+    this.respawnWeaknessTimer = RESPAWN_DEBUFF_DURATION_SEC;
+    this.campfireTeleportChannel = null;
+    this.lastHealFeedback = null;
+
+    let locationLabel = 'в начале карты';
+    let percentRestored = 40;
+
+    if (this.playerBed) {
+      this.playerPos.set(this.playerBed.position.x, 0, this.playerBed.position.z);
+      if (this.mapMode === 'labyrinth') {
+        this.resolveLabyrinthCollisions(this.playerPos);
+      }
+      this.hp = Math.max(1, Math.round(this.maxHp * 0.8));
+      this.mp = Math.round(this.maxMp * 0.8);
+      locationLabel = 'у кровати';
+      percentRestored = 80;
+    } else if (this.campfires.length > 0) {
+      const lastCampfire = this.campfires[this.campfires.length - 1];
       this.playerPos.set(lastCampfire.position.x, 0, lastCampfire.position.z + 2.2);
+      if (this.mapMode === 'labyrinth') {
+        this.resolveLabyrinthCollisions(this.playerPos);
+      }
+      this.hp = Math.max(1, Math.round(this.maxHp * 0.4));
+      this.mp = Math.round(this.maxMp * 0.4);
+      locationLabel = 'у костра';
+      percentRestored = 40;
     } else {
-      this.playerPos.set(0, 0, 82);
+      if (this.mapMode === 'labyrinth') {
+        this.playerPos.set(this.labyrinthStartX, 0, this.labyrinthStartZ);
+      } else {
+        this.playerPos.set(0, 0, 18);
+      }
+      this.hp = Math.max(1, Math.round(this.maxHp * 0.4));
+      this.mp = Math.round(this.maxMp * 0.4);
+      locationLabel = 'в начале карты';
+      percentRestored = 40;
     }
+
     this.playerVel.set(0, 0, 0);
     this.mode = 'playing';
+    this.camera.position.set(this.playerPos.x, 1.72, this.playerPos.z);
     this.spawnParticles(_v1.copy(this.playerPos).setY(1.2), 0x22c55e, 28, 5.5);
     this.pushHudSnapshot();
+    return { locationLabel, percentRestored };
   }
 
   private resolveLabyrinthCollisions(pos: THREE.Vector3, extraRadius = 0) {
@@ -12899,10 +13623,34 @@ export class ArcaneWorldEngine {
       this.playerFearImmunityTimer = Math.max(0, this.playerFearImmunityTimer - dt);
     }
 
+    // Tick post-revive invulnerability & revive toast throttle
+    if (this.postReviveInvulnTimer > 0) {
+      this.postReviveInvulnTimer = Math.max(0, this.postReviveInvulnTimer - dt);
+    }
+    if (this.reviveBlockedToastCooldown > 0) {
+      this.reviveBlockedToastCooldown = Math.max(0, this.reviveBlockedToastCooldown - dt);
+    }
+
+    // Co-op Downed 25s bleedout countdown
+    if (this.isDowned) {
+      this.downedRemainingSec = Math.max(0, this.downedRemainingSec - dt);
+      this.reviveHoldTargetId = null;
+      this.reviveHoldProgress = 0;
+      if (this.downedRemainingSec <= 0) {
+        this.giveUpDowned();
+        return;
+      }
+    }
+
+    const sleepRegenMult =
+      !this.isDowned && this.isSleepingOnBed ? BED_SLEEP_REGEN_MULTIPLIER : 1.0;
+
     if (this.playerRegenTimer > 0) {
       this.playerRegenTimer = Math.max(0, this.playerRegenTimer - dt);
-      this.hp = Math.min(this.maxHp, this.hp + 5.0 * dt);
-      this.mp = Math.min(this.maxMp, this.mp + 5.0 * dt);
+      if (!this.isDowned) {
+        this.hp = Math.min(this.maxHp, this.hp + 5.0 * sleepRegenMult * dt);
+        this.mp = Math.min(this.maxMp, this.mp + 5.0 * sleepRegenMult * dt);
+      }
     }
 
     if (this.playerSpeedBuffTimer > 0) {
@@ -12911,6 +13659,11 @@ export class ArcaneWorldEngine {
 
     if (this.playerSlowTimer > 0) {
       this.playerSlowTimer = Math.max(0, this.playerSlowTimer - dt);
+    }
+
+    if (this.respawnWeaknessTimer > 0) {
+      const drainRate = this.isSleepingOnBed ? RESPAWN_DEBUFF_SLEEP_DRAIN_MULT : 1.0;
+      this.respawnWeaknessTimer = Math.max(0, this.respawnWeaknessTimer - dt * drainRate);
     }
 
     // Update Active Arcane Sword (`Магический Меч` [8]): duration, swing cooldown, 5s expiration warning sound, and slash animation!
@@ -12963,18 +13716,34 @@ export class ArcaneWorldEngine {
     audioEngine.setCampfireLoop(inLitCampfireAura, false);
 
     const campfireRegen = getCampfireEffectiveRegen(activeCampfireSheltered);
-    if (inLitCampfireAura) {
-      this.hp = Math.min(this.maxHp, this.hp + campfireRegen.hpRegenPerSec * dt);
+    if (!this.isDowned && inLitCampfireAura) {
+      this.hp = Math.min(this.maxHp, this.hp + campfireRegen.hpRegenPerSec * sleepRegenMult * dt);
     }
 
     // Update Active Cooked Rat/Boar/Bear Food Buff (+10..120 Max HP & +0.1..1.6 HP/s for 1..7 min)
     if (this.activeFoodBuff) {
-      this.hp = Math.min(this.maxHp, this.hp + this.activeFoodBuff.hpRegenPerSec * dt);
+      if (!this.isDowned) {
+        this.hp = Math.min(
+          this.maxHp,
+          this.hp + this.activeFoodBuff.hpRegenPerSec * sleepRegenMult * dt
+        );
+      }
       this.activeFoodBuff.remainingSec = Math.max(0, this.activeFoodBuff.remainingSec - dt);
       if (this.activeFoodBuff.remainingSec <= 0) {
         this.activeFoodBuff = null;
         this.recomputeMaxVitals();
       }
+    }
+
+    // Gentle base sleep HP recovery when resting on bed without campfire/food buff
+    if (
+      !this.isDowned &&
+      this.isSleepingOnBed &&
+      !inLitCampfireAura &&
+      !this.activeFoodBuff &&
+      this.playerRegenTimer <= 0
+    ) {
+      this.hp = Math.min(this.maxHp, this.hp + 0.5 * BED_SLEEP_REGEN_MULTIPLIER * dt);
     }
 
     // Update Active Cooked Bat Food Buff (+10..70 Max MP & +0.1..0.8 MP/s for 1..6 min)
@@ -12991,15 +13760,97 @@ export class ArcaneWorldEngine {
     // Wearable Artifact Bonuses (Gloves MP Regen +0.2..+1.0/s, Boots Move Speed +6..+22%)
     const artBonuses = getCombinedArtifactBonuses(this.equippedArtifacts);
 
-    // Mana Regeneration (1.6 MP/sec base, +0.6 MP/sec if Cat Mursik is tamed, +batMpRegenBonus, +Gloves MP regen, x1.5 near campfire or x3.0 when campfire is surrounded by >= 3 walls!)
+    // Mana Regeneration (multiplied by x1.5 while sleeping on bed, x1.5 near campfire or x3.0 near sheltered campfire!)
     const catBonus = this.activeTamedPet?.species === 'cat' ? 0.6 : 0;
     const baseMpRegen = 1.6 + catBonus + batMpRegenBonus + artBonuses.mpRegenBonus;
-    const effectiveMpRegen = inLitCampfireAura
-      ? baseMpRegen * campfireRegen.mpRegenMultiplier
-      : baseMpRegen;
-    this.mp = Math.min(this.maxMp, this.mp + dt * effectiveMpRegen);
+    const effectiveMpRegen =
+      (inLitCampfireAura ? baseMpRegen * campfireRegen.mpRegenMultiplier : baseMpRegen) *
+      sleepRegenMult;
+    if (!this.isDowned) {
+      this.mp = Math.min(this.maxMp, this.mp + dt * effectiveMpRegen);
+    }
 
-    if (this.keysJustPressed.has('KeyE') && this.playerStunTimer <= 0 && this.playerFearTimer <= 0) {
+    // Co-op Ally Revive Hold ([E] or mobile hold 2.5s within 3.4m, requires 15 MP & Heal off CD)
+    if (
+      !this.isDowned &&
+      this.playerStunTimer <= 0 &&
+      this.playerFearTimer <= 0 &&
+      (this.keysHeld.has(this.interactKeyCode) || this.mobileHoldInteract)
+    ) {
+      let nearestDownedId: string | null = null;
+      let nearestDownedName = '';
+      let nearestDownedX = 0;
+      let nearestDownedZ = 0;
+      let nearestDist = REVIVE_RADIUS_M;
+      for (const [rid, entry] of this.remoteMeshes.entries()) {
+        if (!entry.data.isDowned) continue;
+        const dAlly = Math.hypot(
+          entry.data.x - this.playerPos.x,
+          entry.data.z - this.playerPos.z
+        );
+        if (dAlly <= nearestDist) {
+          nearestDist = dAlly;
+          nearestDownedId = rid;
+          nearestDownedName = entry.data.name;
+          nearestDownedX = entry.data.x;
+          nearestDownedZ = entry.data.z;
+        }
+      }
+
+      if (nearestDownedId) {
+        const canRevive =
+          this.mp >= REVIVE_ALLY_MANA_COST && (this.spellCooldowns.vera_verto || 0) <= 0.05;
+        if (!canRevive) {
+          this.reviveHoldTargetId = null;
+          this.reviveHoldProgress = 0;
+          if (this.reviveBlockedToastCooldown <= 0) {
+            this.reviveBlockedToastCooldown = 1.8;
+            this.callbacks.onReviveBlockedToast?.(
+              'Для поднятия союзника нужно 15 МП и готовое Лечение!'
+            );
+          }
+        } else {
+          if (this.reviveHoldTargetId !== nearestDownedId) {
+            this.reviveHoldTargetId = nearestDownedId;
+            this.reviveHoldProgress = 0;
+          }
+          this.reviveHoldProgress += dt;
+          if (this.reviveHoldProgress >= REVIVE_HOLD_DURATION_SEC) {
+            this.mp = Math.max(0, this.mp - REVIVE_ALLY_MANA_COST);
+            const healLevel = this.callbacks.getSpellLevel?.('vera_verto') ?? 1;
+            this.spellCooldowns.vera_verto = getSpellCooldownForLevel('vera_verto', healLevel);
+            this.spawnParticles(_v1.set(nearestDownedX, 1.2, nearestDownedZ), 0x22c55e, 32, 6.0);
+            audioEngine.playSpellCast('vera_verto', 95);
+            const revivedId = nearestDownedId;
+            this.reviveHoldTargetId = null;
+            this.reviveHoldProgress = 0;
+            this.lastCastBanner = {
+              spellName: `💚 Вы подняли союзника «${nearestDownedName}»!`,
+              qualityPercent: 100,
+              damage: 0,
+              detail: '',
+              color: '#22c55e',
+              timestamp: performance.now(),
+            };
+            this.callbacks.onMultiplayerRevive?.(revivedId);
+            this.pushHudSnapshot();
+          }
+        }
+      } else {
+        this.reviveHoldTargetId = null;
+        this.reviveHoldProgress = 0;
+      }
+    } else {
+      this.reviveHoldTargetId = null;
+      this.reviveHoldProgress = 0;
+    }
+
+    if (
+      !this.isDowned &&
+      this.keysJustPressed.has(this.interactKeyCode) &&
+      this.playerStunTimer <= 0 &&
+      this.playerFearTimer <= 0
+    ) {
       this.tryHarvestOrInteract();
     }
     this.keysJustPressed.clear();
@@ -13211,10 +14062,54 @@ export class ArcaneWorldEngine {
       }
     }
 
-    // 1. Player First-Person WASD / Arrow Movement (disabled while stunned; forced backward for 1.5s during Cave Bear Fear Roar!)
+    // Update Explosive Elite post-death warning circles (zero per-frame allocations)
+    for (let i = this.eliteExplosions.length - 1; i >= 0; i--) {
+      const exp = this.eliteExplosions[i];
+      exp.timer -= dt;
+      if (exp.timer <= 0) {
+        this.worldContentGroup.remove(exp.group);
+        this.eliteExplosions.splice(i, 1);
+        _v1.set(exp.x, 0.5, exp.z);
+        this.spawnParticles(_v1, 0xf97316, 26, 7.5);
+        this.spawnParticles(_v1, 0xfde047, 14, 6.0);
+        audioEngine.playFireTrapSound();
+        const distToExp = Math.hypot(this.playerPos.x - exp.x, this.playerPos.z - exp.z);
+        if (distToExp <= ELITE_EXPLOSIVE_RADIUS_M && this.mode === 'playing') {
+          if (this.damagePlayer(ELITE_EXPLOSIVE_DAMAGE)) {
+            this.lastCastBanner = {
+              spellName: `💥 Взрыв Элиты! -${ELITE_EXPLOSIVE_DAMAGE} ОЗ!`,
+              qualityPercent: 100,
+              damage: ELITE_EXPLOSIVE_DAMAGE,
+              detail: '',
+              color: '#f97316',
+              timestamp: performance.now(),
+            };
+          }
+        }
+      } else {
+        const progress = 1 - exp.timer / exp.maxTimer;
+        const pulse = 0.88 + Math.sin(progress * Math.PI * 10) * 0.12;
+        exp.fillMesh.scale.setScalar(Math.max(0.15, progress));
+        exp.ringMesh.scale.setScalar(pulse);
+      }
+    }
+
+    // Tick Magic Dash cooldown & i-frame timers
+    if (this.dashCooldown > 0) {
+      this.dashCooldown = Math.max(0, this.dashCooldown - dt);
+    }
+    if (this.dashInvulnTimer > 0) {
+      this.dashInvulnTimer = Math.max(0, this.dashInvulnTimer - dt);
+    }
+
+    // 1. Player First-Person WASD / Arrow Movement (disabled while downed or stunned; forced backward for 1.5s during Cave Bear Fear Roar!)
     let moveZ = 0;
     let moveX = 0;
-    if (this.playerFearTimer > 0) {
+    if (this.isDowned) {
+      moveZ = 0;
+      moveX = 0;
+      this.playerVel.set(0, 0, 0);
+    } else if (this.playerFearTimer > 0) {
       // Cave Bear Fear Mechanic ("твой герой убегает назад 1.5 секунды. Типа механика страха"):
       moveZ = -1;
       moveX = 0;
@@ -13226,32 +14121,65 @@ export class ArcaneWorldEngine {
 
       moveX += this.touchMoveX;
       moveZ += this.touchMoveZ;
+    }
 
-      if (this.keysHeld.has('KeyQ')) this.yaw += dt * 1.9;
-      if (this.keysHeld.has('KeyT')) this.yaw -= dt * 1.9;
+    // Auto-wake from bed if player presses any movement input or is feared
+    if (this.isSleepingOnBed && (Math.abs(moveZ) > 0.05 || Math.abs(moveX) > 0.05)) {
+      this.isSleepingOnBed = false;
+      this.pushHudSnapshot();
     }
 
     _forward.set(-Math.sin(this.yaw), 0, -Math.cos(this.yaw)).normalize();
     _right.set(Math.cos(this.yaw), 0, -Math.sin(this.yaw)).normalize();
 
-    _v1.set(0, 0, 0);
-    if (moveZ !== 0 || moveX !== 0) {
-      _v1.addScaledVector(_forward, moveZ).addScaledVector(_right, moveX);
-      if (_v1.lengthSq() > 1) {
-        _v1.normalize();
+    if (this.dashTimer > 0) {
+      const stepDt = Math.min(dt, this.dashTimer);
+      this.dashTimer = Math.max(0, this.dashTimer - dt);
+      const dashStepDist = DASH_DISTANCE_M * (stepDt / DASH_DURATION_SEC);
+      const subSteps = 3;
+      const subDist = dashStepDist / subSteps;
+      for (let s = 0; s < subSteps; s++) {
+        this.playerPos.x += this.dashDir.x * subDist;
+        this.playerPos.z += this.dashDir.z * subDist;
+        if (this.mapMode === 'arena') {
+          const radialDist = Math.hypot(this.playerPos.x, this.playerPos.z);
+          if (radialDist > 36.5) {
+            this.playerPos.x *= 36.5 / radialDist;
+            this.playerPos.z *= 36.5 / radialDist;
+          }
+          if (this.builtWalls.length > 0) {
+            this.resolveLabyrinthCollisions(this.playerPos);
+          }
+        } else {
+          this.resolveLabyrinthCollisions(this.playerPos);
+        }
       }
+      this.playerVel.set(0, 0, 0);
+    } else {
+      _v1.set(0, 0, 0);
+      if (moveZ !== 0 || moveX !== 0) {
+        _v1.addScaledVector(_forward, moveZ).addScaledVector(_right, moveX);
+        if (_v1.lengthSq() > 1) {
+          _v1.normalize();
+        }
+      }
+
+      const speedBuffMult = this.playerSpeedBuffTimer > 0 ? 1.25 : 1.0;
+      const boarSlowMult = this.playerSlowTimer > 0 ? MUD_BALL_SLOW_FACTOR : 1.0;
+      const mudPuddleMult = inMudPuddle ? MUD_PUDDLE_SLOW_FACTOR : 1.0;
+      const bootsSpeedMult = 1 + artBonuses.moveSpeedBonusPercent / 100;
+      const respawnSlowMult =
+        this.respawnWeaknessTimer > 0 && !this.testInvulnerable
+          ? RESPAWN_DEBUFF_SPEED_FACTOR
+          : 1.0;
+      const moveSpeed =
+        7.6 * speedBuffMult * boarSlowMult * mudPuddleMult * bootsSpeedMult * respawnSlowMult;
+      const damp = 1 - Math.exp(-12 * dt);
+      this.playerVel.x = THREE.MathUtils.lerp(this.playerVel.x, _v1.x * moveSpeed, damp);
+      this.playerVel.z = THREE.MathUtils.lerp(this.playerVel.z, _v1.z * moveSpeed, damp);
+
+      this.playerPos.addScaledVector(this.playerVel, dt);
     }
-
-    const speedBuffMult = this.playerSpeedBuffTimer > 0 ? 1.25 : 1.0;
-    const boarSlowMult = this.playerSlowTimer > 0 ? MUD_BALL_SLOW_FACTOR : 1.0;
-    const mudPuddleMult = inMudPuddle ? MUD_PUDDLE_SLOW_FACTOR : 1.0;
-    const bootsSpeedMult = 1 + artBonuses.moveSpeedBonusPercent / 100;
-    const moveSpeed = 7.6 * speedBuffMult * boarSlowMult * mudPuddleMult * bootsSpeedMult;
-    const damp = 1 - Math.exp(-12 * dt);
-    this.playerVel.x = THREE.MathUtils.lerp(this.playerVel.x, _v1.x * moveSpeed, damp);
-    this.playerVel.z = THREE.MathUtils.lerp(this.playerVel.z, _v1.z * moveSpeed, damp);
-
-    this.playerPos.addScaledVector(this.playerVel, dt);
 
     if (this.mapMode === 'arena') {
       const radialDist = Math.hypot(this.playerPos.x, this.playerPos.z);
@@ -13442,7 +14370,9 @@ export class ArcaneWorldEngine {
     const bobY = Math.sin(this.walkDistance * 2.6) * 0.042 * Math.min(1, stepSpeed / 4);
     const bobX = Math.cos(this.walkDistance * 1.3) * 0.024 * Math.min(1, stepSpeed / 4);
 
-    this.camera.position.set(this.playerPos.x + bobX, 1.72 + bobY, this.playerPos.z);
+    const camY = this.isDowned ? 0.72 : this.isSleepingOnBed ? 1.05 : 1.72 + bobY;
+    const camBobX = this.isDowned || this.isSleepingOnBed ? 0 : bobX;
+    this.camera.position.set(this.playerPos.x + camBobX, camY, this.playerPos.z);
     this.camera.rotation.set(this.pitch + shakePitch, this.yaw + shakeYaw, 0, 'YXZ');
 
     // Animate First-Person Hands, Wand Rig, and Summoned Arcane Sword Slash (including Level 6 Dual-Wield Left Hand Sword)!
@@ -14460,16 +15390,17 @@ export class ArcaneWorldEngine {
             );
             if (dEmerge <= WORM_EMERGE_RADIUS) {
               const emergeDmg = this.getScaledEnemyDamage(WORM_EMERGE_DAMAGE);
-              this.damagePlayer(emergeDmg);
-              this.playerStunTimer = Math.max(this.playerStunTimer, WORM_EMERGE_STUN_SEC);
-              this.lastCastBanner = {
-                spellName: `🪱 Прорыв Червя из-под земли! -${emergeDmg} ОЗ и Стан на ${WORM_EMERGE_STUN_SEC} сек.!`,
-                qualityPercent: 100,
-                damage: emergeDmg,
-                detail: '',
-                color: '#ef4444',
-                timestamp: performance.now(),
-              };
+              if (this.damagePlayer(emergeDmg, enemy)) {
+                this.playerStunTimer = Math.max(this.playerStunTimer, WORM_EMERGE_STUN_SEC);
+                this.lastCastBanner = {
+                  spellName: `🪱 Прорыв Червя из-под земли! -${emergeDmg} ОЗ и Стан на ${WORM_EMERGE_STUN_SEC} сек.!`,
+                  qualityPercent: 100,
+                  damage: emergeDmg,
+                  detail: '',
+                  color: '#ef4444',
+                  timestamp: performance.now(),
+                };
+              }
             }
           }
           enemy.state = 'seek';
@@ -14769,16 +15700,17 @@ export class ArcaneWorldEngine {
               const chargeDmg = this.getScaledEnemyDamage(
                 enemy.archetype === 'boss_elemental_4' ? 26 : 20
               );
-              this.damagePlayer(chargeDmg);
-              this.playerStunTimer = Math.max(this.playerStunTimer, 1.0);
-              this.lastCastBanner = {
-                spellName: `💫 Каменный таран! -${chargeDmg} ОЗ и Оглушение на 1 сек.!`,
-                qualityPercent: 100,
-                damage: chargeDmg,
-                detail: '',
-                color: '#ef4444',
-                timestamp: performance.now(),
-              };
+              if (this.damagePlayer(chargeDmg, enemy)) {
+                this.playerStunTimer = Math.max(this.playerStunTimer, 1.0);
+                this.lastCastBanner = {
+                  spellName: `💫 Каменный таран! -${chargeDmg} ОЗ и Оглушение на 1 сек.!`,
+                  qualityPercent: 100,
+                  damage: chargeDmg,
+                  detail: '',
+                  color: '#ef4444',
+                  timestamp: performance.now(),
+                };
+              }
             }
           }
 
@@ -15065,6 +15997,7 @@ export class ArcaneWorldEngine {
             this.spawnSpellProjectile({
               spellId: 'expelliarmus',
               casterId: 'enemy',
+              sourceEnemyId: enemy.id,
               origin: harpyOrigin,
               direction: aim3d,
               damage: this.getScaledEnemyDamage(14),
@@ -15075,7 +16008,7 @@ export class ArcaneWorldEngine {
             // Melee Flying Gargoyle swoops down and slashes the targeted player!
             enemy.velocity.copy(dirToPlayer).multiplyScalar(9.5);
             if (isTargetingLocal && distToPlayer < 4.6) {
-              this.damagePlayer(this.getScaledEnemyDamage(12));
+              this.damagePlayer(this.getScaledEnemyDamage(12), enemy);
             }
           } else if (enemy.archetype === 'mud_monster') {
             // Stage 5 Mud Monster (`Болотный Грязевик`):
@@ -15088,6 +16021,7 @@ export class ArcaneWorldEngine {
                 spellId: 'stupefy',
                 isMudBall: true,
                 casterId: 'enemy',
+                sourceEnemyId: enemy.id,
                 origin: _v1.copy(enemy.position).setY(1.35),
                 direction: dirToPlayer,
                 damage: this.getScaledEnemyDamage(15),
@@ -15111,33 +16045,35 @@ export class ArcaneWorldEngine {
               this.spawnParticles(_v1.copy(enemy.position).setY(1.8), 0xef4444, 28, 7.0);
               audioEngine.playHeavyImpact(false);
               if (isTargetingLocal) {
-                this.playerFearTimer = Math.max(this.playerFearTimer, BEAR_FEAR_DURATION_SEC);
-                this.playerFearImmunityTimer = BEAR_FEAR_DURATION_SEC + BEAR_FEAR_IMMUNITY_POST_SEC;
                 const roarDmg = this.getScaledEnemyDamage(10);
-                this.damagePlayer(roarDmg);
-                this.lastCastBanner = {
-                  spellName: `🐻 Рёв Пещерного Медведя! Страх на ${BEAR_FEAR_DURATION_SEC}с (бег назад)!`,
-                  qualityPercent: 100,
-                  damage: roarDmg,
-                  detail: '',
-                  color: '#ef4444',
-                  timestamp: performance.now(),
-                };
+                if (this.damagePlayer(roarDmg, enemy)) {
+                  this.playerFearTimer = Math.max(this.playerFearTimer, BEAR_FEAR_DURATION_SEC);
+                  this.playerFearImmunityTimer = BEAR_FEAR_DURATION_SEC + BEAR_FEAR_IMMUNITY_POST_SEC;
+                  this.lastCastBanner = {
+                    spellName: `🐻 Рёв Пещерного Медведя! Страх на ${BEAR_FEAR_DURATION_SEC}с (бег назад)!`,
+                    qualityPercent: 100,
+                    damage: roarDmg,
+                    detail: '',
+                    color: '#ef4444',
+                    timestamp: performance.now(),
+                  };
+                }
               }
             } else {
               enemy.velocity.copy(dirToPlayer).multiplyScalar(11.0);
               this.spawnParticles(_v1.copy(enemy.position).setY(1.2), 0xd97706, 20, 5.5);
               if (isTargetingLocal && distToPlayer <= BEAR_CLEAVE_RADIUS) {
                 const cleaveDmg = this.getScaledEnemyDamage(18);
-                this.damagePlayer(cleaveDmg);
-                this.lastCastBanner = {
-                  spellName: `🐾 Широкий удар лапой Медведя! -${cleaveDmg} ОЗ!`,
-                  qualityPercent: 100,
-                  damage: cleaveDmg,
-                  detail: '',
-                  color: '#d97706',
-                  timestamp: performance.now(),
-                };
+                if (this.damagePlayer(cleaveDmg, enemy)) {
+                  this.lastCastBanner = {
+                    spellName: `🐾 Широкий удар лапой Медведя! -${cleaveDmg} ОЗ!`,
+                    qualityPercent: 100,
+                    damage: cleaveDmg,
+                    detail: '',
+                    color: '#d97706',
+                    timestamp: performance.now(),
+                  };
+                }
               }
             }
           } else if (enemy.archetype === 'skeleton_archer') {
@@ -15163,6 +16099,7 @@ export class ArcaneWorldEngine {
                 isArrow: true,
                 speedOverride: arrowSpeed,
                 casterId: 'enemy',
+                sourceEnemyId: enemy.id,
                 origin: arrowOrigin.clone(),
                 direction: spreadDir,
                 damage: this.getScaledEnemyDamage(13),
@@ -15183,7 +16120,7 @@ export class ArcaneWorldEngine {
             } else {
               enemy.velocity.copy(dirToPlayer).multiplyScalar(9.5);
               if (isTargetingLocal && distToPlayer < 4.6) {
-                this.damagePlayer(this.getScaledEnemyDamage(20));
+                this.damagePlayer(this.getScaledEnemyDamage(20), enemy);
               }
             }
           } else if (
@@ -15287,6 +16224,7 @@ export class ArcaneWorldEngine {
                 spellId: 'incendio',
                 isFireWall: true,
                 casterId: 'enemy',
+                sourceEnemyId: enemy.id,
                 origin: fireOrigin,
                 direction: dirToPlayer,
                 damage: this.getScaledEnemyDamage(18),
@@ -15306,6 +16244,7 @@ export class ArcaneWorldEngine {
                 this.spawnSpellProjectile({
                   spellId: 'incendio',
                   casterId: 'enemy',
+                  sourceEnemyId: enemy.id,
                   origin: fireOrigin.clone(),
                   direction: spreadDir,
                   damage: this.getScaledEnemyDamage(15),
@@ -15337,6 +16276,7 @@ export class ArcaneWorldEngine {
                 this.spawnSpellProjectile({
                   spellId: 'glacius',
                   casterId: 'enemy',
+                  sourceEnemyId: enemy.id,
                   origin: iceOrigin.clone(),
                   direction: spreadDir,
                   damage: this.getScaledEnemyDamage(14),
@@ -15350,7 +16290,7 @@ export class ArcaneWorldEngine {
             enemy.velocity.copy(dirToPlayer).multiplyScalar(8.5);
             this.spawnParticles(_v1.copy(enemy.position).setY(0.3), 0xd97706, 20, 6.2);
             if (isTargetingLocal && distToPlayer < 4.8) {
-              this.damagePlayer(this.getScaledEnemyDamage(18));
+              this.damagePlayer(this.getScaledEnemyDamage(18), enemy);
             }
           } else if (enemy.archetype === 'boss_elemental_4') {
             enemy.attackCycle = (enemy.attackCycle + 1) % 4;
@@ -15486,6 +16426,7 @@ export class ArcaneWorldEngine {
               this.spawnSpellProjectile({
                 spellId: 'stupefy',
                 casterId: 'enemy',
+                sourceEnemyId: enemy.id,
                 origin: _v1.copy(enemy.position).setY(1.4),
                 direction: spreadDir,
                 damage: this.getScaledEnemyDamage(12),
@@ -15496,26 +16437,27 @@ export class ArcaneWorldEngine {
           } else if (enemy.archetype === 'frost_charger') {
             enemy.velocity.copy(dirToPlayer).multiplyScalar(12);
             if (isTargetingLocal && distToPlayer < 4.5) {
-              this.damagePlayer(this.getScaledEnemyDamage(14));
+              this.damagePlayer(this.getScaledEnemyDamage(14), enemy);
             }
           } else if (enemy.archetype === 'wild_boar') {
             enemy.velocity.copy(dirToPlayer).multiplyScalar(11.5);
             if (isTargetingLocal && distToPlayer < WILD_BOAR_MELEE_RANGE) {
               const boarDmg = this.getScaledEnemyDamage(11);
-              this.damagePlayer(boarDmg);
-              this.playerSlowTimer = BOAR_SLOW_DURATION_SEC;
-              this.lastCastBanner = {
-                spellName: `🐗 Удар Дикого Кабана! Замедление -${BOAR_SLOW_PERCENT}% на ${BOAR_SLOW_DURATION_SEC}с`,
-                qualityPercent: 100,
-                damage: boarDmg,
-                detail: '',
-                color: '#ea580c',
-                timestamp: performance.now(),
-              };
+              if (this.damagePlayer(boarDmg, enemy)) {
+                this.playerSlowTimer = BOAR_SLOW_DURATION_SEC;
+                this.lastCastBanner = {
+                  spellName: `🐗 Удар Дикого Кабана! Замедление -${BOAR_SLOW_PERCENT}% на ${BOAR_SLOW_DURATION_SEC}с`,
+                  qualityPercent: 100,
+                  damage: boarDmg,
+                  detail: '',
+                  color: '#ea580c',
+                  timestamp: performance.now(),
+                };
+              }
             }
           } else {
             if (isTargetingLocal && distToPlayer < 3.8) {
-              this.damagePlayer(this.getScaledEnemyDamage(8));
+              this.damagePlayer(this.getScaledEnemyDamage(8), enemy);
             }
           }
         }
@@ -15691,33 +16633,34 @@ export class ArcaneWorldEngine {
         ) {
           this.spawnParticles(proj.position, 0x38bdf8, 14, 5);
           audioEngine.playHeavyImpact(false);
-          this.damagePlayer(proj.damage);
+          this.damagePlayer(proj.damage, proj.sourceEnemyId);
           hit = true;
         } else if (hitDistToPlayer < hitThreshold) {
-          this.damagePlayer(proj.damage);
-          if (proj.isFireWall) {
-            this.playerBurnTimer = 2.0;
-            this.playerBurnTickAccum = 0;
-            this.lastCastBanner = {
-              spellName: `🔥 Огненная стена! -${proj.damage} ОЗ + горение 2 сек.`,
-              qualityPercent: 100,
-              damage: proj.damage,
-              detail: '',
-              color: '#f97316',
-              timestamp: performance.now(),
-            };
-          } else if (proj.isMudBall) {
-            this.playerSlowTimer = Math.max(this.playerSlowTimer, MUD_BALL_SLOW_DURATION_SEC);
-            this.lastCastBanner = {
-              spellName: `🟤 Гигантский ком грязи! -${proj.damage} ОЗ и замедление -30% на ${MUD_BALL_SLOW_DURATION_SEC}с!`,
-              qualityPercent: 100,
-              damage: proj.damage,
-              detail: '',
-              color: '#a16207',
-              timestamp: performance.now(),
-            };
-          } else if (proj.spellId === 'glacius') {
-            this.playerSlowTimer = Math.max(this.playerSlowTimer, 2.0);
+          if (this.damagePlayer(proj.damage, proj.sourceEnemyId)) {
+            if (proj.isFireWall) {
+              this.playerBurnTimer = 2.0;
+              this.playerBurnTickAccum = 0;
+              this.lastCastBanner = {
+                spellName: `🔥 Огненная стена! -${proj.damage} ОЗ + горение 2 сек.`,
+                qualityPercent: 100,
+                damage: proj.damage,
+                detail: '',
+                color: '#f97316',
+                timestamp: performance.now(),
+              };
+            } else if (proj.isMudBall) {
+              this.playerSlowTimer = Math.max(this.playerSlowTimer, MUD_BALL_SLOW_DURATION_SEC);
+              this.lastCastBanner = {
+                spellName: `🟤 Гигантский ком грязи! -${proj.damage} ОЗ и замедление -30% на ${MUD_BALL_SLOW_DURATION_SEC}с!`,
+                qualityPercent: 100,
+                damage: proj.damage,
+                detail: '',
+                color: '#a16207',
+                timestamp: performance.now(),
+              };
+            } else if (proj.spellId === 'glacius') {
+              this.playerSlowTimer = Math.max(this.playerSlowTimer, 2.0);
+            }
           }
           hit = true;
         }
@@ -16244,6 +17187,39 @@ export class ArcaneWorldEngine {
           'dark_core_shard'
         );
       }
+      if (enemy.isElite) {
+        if (enemy.eliteAffix === 'explosive') {
+          this.spawnEliteDeathExplosion(enemy.position.x, enemy.position.z);
+        }
+        // Guaranteed Elite Reward: 35% stage-appropriate wearable artifact OR 65% rare/trophy upgrade reagent
+        const stageForPool = (this.labyrinthStage === 0 ? 1 : this.labyrinthStage) as LabyrinthStageId;
+        const stageChests = getLabyrinthChests(stageForPool);
+        const stageArtifacts: ArtifactId[] = [];
+        for (const ch of stageChests) {
+          if (ch.artifactPool) {
+            for (const artId of ch.artifactPool) {
+              if (!stageArtifacts.includes(artId)) {
+                stageArtifacts.push(artId);
+              }
+            }
+          }
+        }
+        if (stageArtifacts.length > 0 && Math.random() < ELITE_ARTIFACT_DROP_CHANCE) {
+          const pickedArt = stageArtifacts[Math.floor(Math.random() * stageArtifacts.length)];
+          this.callbacks.onEliteArtifactDrop?.(pickedArt, enemy.name);
+        } else {
+          const rarePoolLen = RARE_UPGRADE_REAGENTS.length + TROPHY_UPGRADE_REAGENTS.length;
+          const rIdx = Math.floor(Math.random() * rarePoolLen);
+          const rareReagent =
+            rIdx < RARE_UPGRADE_REAGENTS.length
+              ? RARE_UPGRADE_REAGENTS[rIdx]
+              : TROPHY_UPGRADE_REAGENTS[rIdx - RARE_UPGRADE_REAGENTS.length];
+          this.spawnLootDrop(
+            _v2.set(enemy.position.x + 0.9, 0, enemy.position.z - 0.6),
+            rareReagent
+          );
+        }
+      }
 
       // 10-step XP gradation across Maps 1..5 (Difficulty 1) and Maps 6..10 (Difficulty 2 / Diablo)!
       const xpReward = evaluateEnemyKillXp(
@@ -16314,9 +17290,17 @@ export class ArcaneWorldEngine {
     }
   }
 
-  private damagePlayer(amount: number) {
-    if (this.testInvulnerable) {
-      return;
+  private damagePlayer(amount: number, sourceEnemy?: EnemyActor | string): boolean {
+    if (
+      this.testInvulnerable ||
+      this.dashInvulnTimer > 0 ||
+      this.postReviveInvulnTimer > 0 ||
+      this.isDowned
+    ) {
+      return false;
+    }
+    if (this.isSleepingOnBed) {
+      this.isSleepingOnBed = false;
     }
     const artBonuses = getCombinedArtifactBonuses(this.equippedArtifacts);
     if (artBonuses.evasionPercent > 0 && Math.random() * 100 < artBonuses.evasionPercent) {
@@ -16329,7 +17313,7 @@ export class ArcaneWorldEngine {
         color: '#38bdf8',
         timestamp: performance.now(),
       };
-      return;
+      return false;
     }
 
     if (artBonuses.damageReductionPercent > 0) {
@@ -16350,15 +17334,35 @@ export class ArcaneWorldEngine {
     this.cameraTrauma = Math.min(1, this.cameraTrauma + 0.42);
     audioEngine.playPlayerHurt(amount);
 
-    if (this.hp <= 0 && this.mode === 'playing') {
-      this.mode = 'gameover';
-      audioEngine.playDefeatSting();
-      this.callbacks.onGameOver(false, {
-        score: this.score,
-        wave: this.wave,
-        enemiesDefeated: this.enemiesDefeated,
-      });
+    // Vampiric Elite Mob affix: heals itself for 25% of damage dealt + red particle burst
+    if (sourceEnemy && amount > 0) {
+      const attacker =
+        typeof sourceEnemy === 'string'
+          ? this.enemies.find((e) => e.id === sourceEnemy)
+          : sourceEnemy;
+      if (
+        attacker &&
+        attacker.eliteAffix === 'vampiric' &&
+        attacker.state !== 'ko' &&
+        attacker.hp > 0
+      ) {
+        const vampHeal = Math.max(1, Math.round(amount * 0.25));
+        attacker.hp = Math.min(attacker.maxHp, attacker.hp + vampHeal);
+        this.drawEnemyHpBarCanvas(
+          attacker.hpBarCanvas,
+          attacker.hpBarTexture,
+          formatEnemyDisplayName(attacker.name, attacker.shieldGuardActive),
+          attacker.hp,
+          attacker.maxHp
+        );
+        this.spawnParticles(_v1.copy(attacker.position).setY(1.3), 0xef4444, 12, 4.2);
+      }
     }
+
+    if (this.hp <= 0 && this.mode === 'playing') {
+      this.handlePlayerLethalDamage();
+    }
+    return true;
   }
 
   private updateParticles(dt: number) {
@@ -16630,10 +17634,37 @@ export class ArcaneWorldEngine {
   }
 
   private getNearbyInteractPrompt(): string | null {
+    if (this.isDowned) return null;
+    const keyLbl = formatKeyCodeLabel(this.interactKeyCode);
+
+    for (const entry of this.remoteMeshes.values()) {
+      if (entry.data.isDowned) {
+        const dAlly = Math.hypot(
+          entry.data.x - this.playerPos.x,
+          entry.data.z - this.playerPos.z
+        );
+        if (dAlly <= REVIVE_RADIUS_M) {
+          return `[${keyLbl}] Удерживать 2.5с — Поднять союзника (${entry.data.name})`;
+        }
+      }
+    }
+
+    if (this.playerBed) {
+      const dBed = Math.hypot(
+        this.playerBed.position.x - this.playerPos.x,
+        this.playerBed.position.z - this.playerPos.z
+      );
+      if (dBed <= BED_INTERACT_RADIUS) {
+        return this.isSleepingOnBed
+          ? `[${keyLbl}] Встать с кровати`
+          : `[${keyLbl}] Поспать на кровати (+50% реген ОЗ/МП)`;
+      }
+    }
+
     for (const cf of this.campfires) {
       const d = Math.hypot(cf.position.x - this.playerPos.x, cf.position.z - this.playerPos.z);
       if (cf.isLit && d <= CAMPFIRE_HEAL_RADIUS + 0.6) {
-        return `[E] Готовить у костра (Зелья и Мясные блюда)`;
+        return `[${keyLbl}] Готовить у костра (Зелья и Мясные блюда)`;
       }
       if (!cf.isLit && d <= 5.0) {
         return `Костёр сложен — выстрелите заклинанием «Огонь» [1], чтобы зажечь!`;
@@ -16642,28 +17673,28 @@ export class ArcaneWorldEngine {
     for (const chest of this.chests) {
       if (this.controlScheme === 'mobile') {
         if (!chest.looted && chest.position.distanceTo(this.playerPos) <= 4.8) {
-          return `[E] Взять сундук: ${chest.spec.label}`;
+          return `[${keyLbl}] Взять сундук: ${chest.spec.label}`;
         }
       } else {
         if (chest.opened && !chest.looted && chest.position.distanceTo(this.playerPos) <= 4.5) {
-          return `[E] Взять добычу: ${chest.spec.label}`;
+          return `[${keyLbl}] Взять добычу: ${chest.spec.label}`;
         }
         if (!chest.opened && chest.position.distanceTo(this.playerPos) <= 4.2) {
-          return `[E] Открыть и осмотреть: ${chest.spec.label}`;
+          return `[${keyLbl}] Открыть и осмотреть: ${chest.spec.label}`;
         }
       }
     }
     for (const animal of this.animals) {
       if (animal.position.distanceTo(this.playerPos) < 4.5) {
         if (!animal.isTamed) {
-          return `[E] Приручить питомца: ${animal.name} (${animal.title}) — можно выбрать только 1`;
+          return `[${keyLbl}] Приручить питомца: ${animal.name} (${animal.title}) — можно выбрать только 1`;
         }
       }
     }
     // Dropped loot items are vacuumed automatically on walk-over (< 1.45m) with zero interact overlay.
     for (const node of this.harvestNodes) {
       if (node.cooldown <= 0 && node.position.distanceTo(this.playerPos) < 4.5) {
-        return `[E] Собрать: ${node.name} (${REAGENTS[node.reagentId].name})`;
+        return `[${keyLbl}] Собрать: ${node.name} (${REAGENTS[node.reagentId].name})`;
       }
     }
     return null;
@@ -16838,6 +17869,39 @@ export class ArcaneWorldEngine {
           }
         : null,
       playerFearTimeLeft: Number(this.playerFearTimer.toFixed(1)),
+      respawnWeaknessTimeLeft: Number(this.respawnWeaknessTimer.toFixed(1)),
+      dashCooldown: Number(this.dashCooldown.toFixed(1)),
+      healFeedback: (() => {
+        if (!this.lastHealFeedback) return null;
+        const remainingMs = this.lastHealFeedback.expiresAtMs - performance.now();
+        if (remainingMs <= 0) {
+          this.lastHealFeedback = null;
+          return null;
+        }
+        return {
+          amount: this.lastHealFeedback.amount,
+          prevHpRatio: this.lastHealFeedback.prevHpRatio,
+          remainingMs: Math.round(remainingMs),
+        };
+      })(),
+      hasBed: Boolean(this.playerBed),
+      hasCampfire: this.campfires.length > 0,
+      isSleepingOnBed: this.isSleepingOnBed,
+      downedState: this.isDowned
+        ? {
+            remainingSec: Number(this.downedRemainingSec.toFixed(1)),
+            totalSec: DOWNED_DURATION_SEC,
+          }
+        : null,
+      reviveProgress:
+        this.reviveHoldTargetId && this.reviveHoldProgress > 0
+          ? {
+              targetName:
+                this.remoteMeshes.get(this.reviveHoldTargetId)?.data.name || 'Союзник',
+              progress: Number(this.reviveHoldProgress.toFixed(2)),
+              total: REVIVE_HOLD_DURATION_SEC,
+            }
+          : null,
       testInvulnerable: this.testInvulnerable,
       spellCooldowns: { ...this.spellCooldowns },
       openChestPreview:
@@ -16981,6 +18045,7 @@ export class ArcaneWorldEngine {
           hp: Math.round(this.hp),
           maxHp: Math.round(this.maxHp),
           shieldActive: Boolean(this.heldProp),
+          isDowned: this.isDowned,
         });
       }
 
@@ -17034,6 +18099,21 @@ export class ArcaneWorldEngine {
       this.keysJustPressed.add(e.code);
     }
     this.keysHeld.add(e.code);
+    if (
+      this.mode === 'playing' &&
+      this.isSleepingOnBed &&
+      (e.code === 'KeyW' ||
+        e.code === 'KeyA' ||
+        e.code === 'KeyS' ||
+        e.code === 'KeyD' ||
+        e.code === 'ArrowUp' ||
+        e.code === 'ArrowDown' ||
+        e.code === 'ArrowLeft' ||
+        e.code === 'ArrowRight')
+    ) {
+      this.isSleepingOnBed = false;
+      this.pushHudSnapshot();
+    }
   };
 
   private onKeyUp = (e: KeyboardEvent) => {
@@ -17113,6 +18193,23 @@ export class ArcaneWorldEngine {
       this.critterAssetCache = null;
     }
     this.ambientCritters = [];
+    this.eliteExplosions = [];
+    this.eliteRingGeo?.dispose();
+    this.eliteRingGeo = null;
+    if (this.eliteRingMats) {
+      for (const k of ELITE_AFFIX_IDS) {
+        this.eliteRingMats[k]?.dispose();
+      }
+      this.eliteRingMats = null;
+    }
+    this.eliteExplosionRingGeo?.dispose();
+    this.eliteExplosionRingGeo = null;
+    this.eliteExplosionFillGeo?.dispose();
+    this.eliteExplosionFillGeo = null;
+    this.eliteExplosionRingMat?.dispose();
+    this.eliteExplosionRingMat = null;
+    this.eliteExplosionFillMat?.dispose();
+    this.eliteExplosionFillMat = null;
     if (
       typeof window !== 'undefined' &&
       (window as unknown as { __arcaneEngine?: ArcaneWorldEngine }).__arcaneEngine === this

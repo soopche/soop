@@ -142,6 +142,13 @@ export function recordWorldEventHistory(
       }
     }
   }
+  if (payload.kind === 'bed_place') {
+    for (const key of Array.from(history.keys())) {
+      if (key.startsWith('bed_place_')) {
+        history.delete(key);
+      }
+    }
+  }
   history.set(`${payload.kind}_${payload.targetId}`, { eventId, payload });
 }
 
@@ -635,6 +642,11 @@ export interface MqttRoomConnectionOptions {
     healerName: string;
     healAmount: number;
   }) => void;
+  onPlayerRevived?: (data: {
+    targetId: string;
+    reviverId: string;
+    reviverName: string;
+  }) => void;
   onLootDrop?: (data: LootDropSyncPayload) => void;
   onLootPickup?: (data: LootPickupSyncPayload) => void;
   onDuelReset: () => void;
@@ -665,6 +677,7 @@ export interface MqttRoomController {
     hp: number;
     maxHp: number;
     shieldActive: boolean;
+    isDowned?: boolean;
     name: string;
     staffId: string;
     level: number;
@@ -681,6 +694,7 @@ export interface MqttRoomController {
   }) => void;
   sendPlayerHit: (targetId: string, damage: number, attackerName: string) => void;
   sendPlayerHeal: (targetId: string, healAmount: number, healerName: string) => void;
+  sendPlayerRevive: (targetId: string, reviverName: string) => void;
   sendEnemyHit: (payload: {
     hitId: string;
     enemyId: string;
@@ -784,6 +798,13 @@ type RoomEventMessage =
       healerId: string;
       healerName: string;
       healAmount: number;
+    }
+  | {
+      type: 'player_revive';
+      eventId: string;
+      targetId: string;
+      reviverId: string;
+      reviverName: string;
     }
   | {
       type: 'enemy_hit';
@@ -936,6 +957,7 @@ export function connectMqttRoom(opts: MqttRoomConnectionOptions): MqttRoomContro
     level: Math.max(1, Math.round(opts.level || 1)),
     staffId: (opts.staffId || 'wand_ollivander').slice(0, 40),
     shieldActive: false,
+    isDowned: false,
     wins: 0,
     isDead: false,
     joinedAtMs: selfJoinedAtMs,
@@ -1022,8 +1044,10 @@ export function connectMqttRoom(opts: MqttRoomConnectionOptions): MqttRoomContro
     activeDroppedLoot.clear();
     for (const p of playersMap.values()) {
       p.isDead = false;
+      p.isDowned = false;
     }
     selfPlayer.isDead = false;
+    selfPlayer.isDowned = false;
     seenDeadIds.clear();
   };
 
@@ -1159,6 +1183,27 @@ export function connectMqttRoom(opts: MqttRoomConnectionOptions): MqttRoomContro
           healerName: msg.healerName,
           healAmount: msg.healAmount,
         });
+        break;
+      }
+
+      case 'player_revive': {
+        if (rememberId(msg.eventId)) return;
+        const target = playersMap.get(msg.targetId);
+        if (target) {
+          target.isDead = false;
+          target.isDowned = false;
+          target.hp = Math.max(1, Math.round(target.maxHp * 0.4));
+        }
+        emitPlayersSync();
+        if (msg.targetId === selfId) {
+          selfPlayer.isDead = false;
+          selfPlayer.isDowned = false;
+          opts.onPlayerRevived?.({
+            targetId: msg.targetId,
+            reviverId: msg.reviverId,
+            reviverName: msg.reviverName,
+          });
+        }
         break;
       }
 
@@ -1327,6 +1372,7 @@ export function connectMqttRoom(opts: MqttRoomConnectionOptions): MqttRoomContro
         const p = playersMap.get(msg.playerId);
         if (p) {
           p.isDead = false;
+          p.isDowned = false;
           p.hp = msg.maxHp;
         }
         emitPlayersSync();
@@ -1373,9 +1419,11 @@ export function connectMqttRoom(opts: MqttRoomConnectionOptions): MqttRoomContro
         if (msg.senderId === selfId || rememberId(msg.eventId)) return;
         for (const p of playersMap.values()) {
           p.isDead = false;
+          p.isDowned = false;
           p.hp = p.maxHp;
         }
         selfPlayer.isDead = false;
+        selfPlayer.isDowned = false;
         selfPlayer.hp = selfPlayer.maxHp;
         emitPlayersSync();
         opts.onDuelReset();
@@ -1539,6 +1587,7 @@ export function connectMqttRoom(opts: MqttRoomConnectionOptions): MqttRoomContro
 
     sendMove: (pos) => {
       if (disposed) return;
+      const nextDowned = Boolean(pos.isDowned);
       selfPlayer = {
         ...selfPlayer,
         x: pos.x,
@@ -1548,6 +1597,7 @@ export function connectMqttRoom(opts: MqttRoomConnectionOptions): MqttRoomContro
         hp: Math.max(0, Math.round(pos.hp)),
         maxHp: Math.max(1, Math.round(pos.maxHp)),
         shieldActive: pos.shieldActive,
+        isDowned: nextDowned,
         name: (pos.name || selfPlayer.name).trim().slice(0, 40) || 'Арканист',
         staffId: (pos.staffId || selfPlayer.staffId).slice(0, 40),
         level: Math.max(1, Math.round(pos.level || selfPlayer.level)),
@@ -1558,7 +1608,7 @@ export function connectMqttRoom(opts: MqttRoomConnectionOptions): MqttRoomContro
       const now = performance.now();
       const hasPeers = playersMap.size > 1;
       const minInterval = hasPeers ? 75 : 500;
-      const sig = `${pos.x.toFixed(1)}_${pos.z.toFixed(1)}_${pos.rotY.toFixed(1)}_${pos.hp}_${pos.maxHp}_${pos.shieldActive}_${pos.staffId}_${pos.level}_${pos.name}`;
+      const sig = `${pos.x.toFixed(1)}_${pos.z.toFixed(1)}_${pos.rotY.toFixed(1)}_${pos.hp}_${pos.maxHp}_${pos.shieldActive}_${nextDowned}_${pos.staffId}_${pos.level}_${pos.name}`;
       if (sig === lastMoveSignature && now - lastMovePublishedAt < PLAYER_HEARTBEAT_MS) return;
       if (now - lastMovePublishedAt < minInterval) return;
 
@@ -1610,6 +1660,26 @@ export function connectMqttRoom(opts: MqttRoomConnectionOptions): MqttRoomContro
         healerName,
         healAmount: Math.max(1, Math.round(healAmount)),
       } satisfies RoomEventMessage);
+    },
+
+    sendPlayerRevive: (targetId, reviverName) => {
+      if (disposed || !targetId) return;
+      const eventId = `previve_${selfId}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      rememberId(eventId);
+      const target = playersMap.get(targetId);
+      if (target) {
+        target.isDead = false;
+        target.isDowned = false;
+        target.hp = Math.max(1, Math.round(target.maxHp * 0.4));
+      }
+      publishJson(eventsTopic, {
+        type: 'player_revive',
+        eventId,
+        targetId,
+        reviverId: selfId,
+        reviverName: (reviverName || selfPlayer.name).trim().slice(0, 40) || 'Арканист',
+      } satisfies RoomEventMessage);
+      emitPlayersSync();
     },
 
     sendEnemyHit: (payload) => {
@@ -1817,6 +1887,7 @@ export function connectMqttRoom(opts: MqttRoomConnectionOptions): MqttRoomContro
     sendPlayerDied: (stage) => {
       if (disposed || currentLabyrinthMode !== 'shared') return;
       selfPlayer.isDead = true;
+      selfPlayer.isDowned = false;
       selfPlayer.hp = 0;
       playersMap.set(selfId, selfPlayer);
       publishSelfState(false);
@@ -1853,6 +1924,7 @@ export function connectMqttRoom(opts: MqttRoomConnectionOptions): MqttRoomContro
     sendPlayerRespawn: (maxHp) => {
       if (disposed) return;
       selfPlayer.isDead = false;
+      selfPlayer.isDowned = false;
       selfPlayer.hp = Math.max(1, Math.round(maxHp || selfPlayer.maxHp));
       playersMap.set(selfId, selfPlayer);
       publishSelfState(false);
@@ -1871,9 +1943,11 @@ export function connectMqttRoom(opts: MqttRoomConnectionOptions): MqttRoomContro
       if (disposed) return;
       for (const p of playersMap.values()) {
         p.isDead = false;
+        p.isDowned = false;
         p.hp = p.maxHp;
       }
       selfPlayer.isDead = false;
+      selfPlayer.isDowned = false;
       selfPlayer.hp = selfPlayer.maxHp;
       playersMap.set(selfId, selfPlayer);
       publishSelfState(false);
