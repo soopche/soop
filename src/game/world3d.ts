@@ -4768,21 +4768,6 @@ export class ArcaneWorldEngine {
             new THREE.Vector3(-12, 0, -32),
           ];
     treeSpots.forEach((p, i) => this.spawnTreeNode(p, i));
-    if (this.difficultyTier === 0 && this.labyrinthStage >= 1 && treeSpots.length > 0) {
-      const extraTreeOffsets: Array<[number, number]> = [
-        [3.2, 2.6],
-        [-3.2, 2.6],
-        [3.2, -2.6],
-        [-3.2, -2.6],
-      ];
-      for (let k = 0; k < 4; k++) {
-        const baseSpot = treeSpots[Math.floor((k * treeSpots.length) / 4) % treeSpots.length];
-        const [ox, oz] = extraTreeOffsets[k];
-        const extraPos = new THREE.Vector3(baseSpot.x + ox, 0, baseSpot.z + oz);
-        this.resolveLabyrinthCollisions(extraPos, 1.35);
-        this.spawnTreeNode(extraPos, treeSpots.length + k);
-      }
-    }
 
     const herbSpots =
       this.labyrinthStage === 0
@@ -4817,18 +4802,61 @@ export class ArcaneWorldEngine {
             new THREE.Vector3(-28, 0, -44),
           ];
     herbSpots.forEach((p, i) => this.spawnHerbNode(p, i));
-    if (this.difficultyTier === 0 && this.labyrinthStage >= 1 && herbSpots.length > 0) {
-      const extraHerbOffsets: Array<[number, number]> = [
-        [2.8, 2.2],
-        [-2.8, -2.2],
-        [2.4, -2.8],
+
+    // Kids Mode: place +4 extra trees and +3 extra mandrakes in widely separated open spots across the whole map
+    // (never clumped next to existing trees/mandrakes, walls, traps, chests, start, or boss arena)
+    if (this.difficultyTier === 0 && this.labyrinthStage >= 1) {
+      const stageTrapsForAvoid = getLabyrinthFloorTraps(this.labyrinthStage);
+      const stageSpikesForAvoid = getLabyrinthSpikeTrapZones(this.labyrinthStage);
+      const stageChestsForAvoid = getLabyrinthChests(this.labyrinthStage);
+      const hazardAvoidPts: Array<{ x: number; z: number; r: number }> = [
+        { x: this.labyrinthStartX, z: this.labyrinthStartZ, r: 9.0 },
+        { x: this.labyrinthGoalPos.x, z: this.labyrinthGoalPos.z, r: 22.0 },
+        ...stageTrapsForAvoid.map((t) => ({ x: t.x, z: t.z, r: 4.2 })),
+        ...stageSpikesForAvoid.map((s) => ({ x: s.x, z: s.z, r: 5.5 })),
+        ...stageChestsForAvoid.map((c) => ({ x: c.x, z: c.z, r: 4.5 })),
       ];
-      for (let k = 0; k < 3; k++) {
-        const baseSpot = herbSpots[Math.floor((k * herbSpots.length) / 3) % herbSpots.length];
-        const [ox, oz] = extraHerbOffsets[k];
-        const extraPos = new THREE.Vector3(baseSpot.x + ox, 0, baseSpot.z + oz);
-        this.resolveLabyrinthCollisions(extraPos, 1.0);
-        this.spawnHerbNode(extraPos, herbSpots.length + k);
+
+      const placedTrees: THREE.Vector3[] = treeSpots.map((p) => p.clone());
+      const placedHerbs: THREE.Vector3[] = herbSpots.map((p) => p.clone());
+      const zStart = this.labyrinthStartZ - 8;
+      const zEnd = this.labyrinthGoalPos.z + 22;
+      const zSpan = Math.max(20, zStart - zEnd);
+
+      const treeFractions = [0.16, 0.38, 0.62, 0.84];
+      for (let k = 0; k < treeFractions.length; k++) {
+        const bandCenterZ = zStart - zSpan * treeFractions[k];
+        const spot = this.findWellSpacedLabyrinthSpot(
+          bandCenterZ,
+          zSpan * 0.16,
+          placedTrees,
+          placedHerbs,
+          hazardAvoidPts,
+          2.0,
+          k % 2 === 0 ? -1 : 1
+        );
+        if (spot) {
+          placedTrees.push(spot);
+          this.spawnTreeNode(spot, treeSpots.length + k);
+        }
+      }
+
+      const herbFractions = [0.22, 0.52, 0.80];
+      for (let k = 0; k < herbFractions.length; k++) {
+        const bandCenterZ = zStart - zSpan * herbFractions[k];
+        const spot = this.findWellSpacedLabyrinthSpot(
+          bandCenterZ,
+          zSpan * 0.18,
+          placedHerbs,
+          placedTrees,
+          hazardAvoidPts,
+          1.6,
+          k % 2 === 0 ? 1 : -1
+        );
+        if (spot) {
+          placedHerbs.push(spot);
+          this.spawnHerbNode(spot, herbSpots.length + k);
+        }
       }
     }
 
@@ -4934,10 +4962,9 @@ export class ArcaneWorldEngine {
         // END OF STAGE 1 BOSS guarding the Portal at Z = -82!
         { pos: new THREE.Vector3(0, 0, -82), arch: 'boss_mage_1' },
       ];
-      stage1Enemies.forEach((spec, idx) => {
-        if (this.difficultyTier === 0 && !spec.arch.startsWith('boss_') && idx % 3 === 1) {
-          return;
-        }
+      const finalStage1 =
+        this.difficultyTier === 0 ? this.selectAndSpaceKidsEnemies(stage1Enemies) : stage1Enemies;
+      finalStage1.forEach((spec, idx) => {
         this.spawnSingleEnemy(spec.arch, spec.pos, idx, 1);
       });
     } else if (this.labyrinthStage === 2) {
@@ -4966,10 +4993,9 @@ export class ArcaneWorldEngine {
         { pos: new THREE.Vector3(9.5, 0, -102), arch: 'boss_totem' },
         { pos: new THREE.Vector3(0, 0, -106), arch: 'boss_mage_2' },
       ];
-      stage2Enemies.forEach((spec, idx) => {
-        if (this.difficultyTier === 0 && !spec.arch.startsWith('boss_') && idx % 3 === 1) {
-          return;
-        }
+      const finalStage2 =
+        this.difficultyTier === 0 ? this.selectAndSpaceKidsEnemies(stage2Enemies) : stage2Enemies;
+      finalStage2.forEach((spec, idx) => {
         this.spawnSingleEnemy(spec.arch, spec.pos, idx, 2);
       });
     } else if (this.labyrinthStage === 3) {
@@ -5005,10 +5031,9 @@ export class ArcaneWorldEngine {
         { pos: new THREE.Vector3(11, 0, -130), arch: 'boss_totem' },
         { pos: new THREE.Vector3(0, 0, -134), arch: 'boss_mage_3' },
       ];
-      stage3Enemies.forEach((spec, idx) => {
-        if (this.difficultyTier === 0 && !spec.arch.startsWith('boss_') && idx % 3 === 1) {
-          return;
-        }
+      const finalStage3 =
+        this.difficultyTier === 0 ? this.selectAndSpaceKidsEnemies(stage3Enemies) : stage3Enemies;
+      finalStage3.forEach((spec, idx) => {
         this.spawnSingleEnemy(spec.arch, spec.pos, idx, 4);
       });
     } else if (this.labyrinthStage === 4) {
@@ -5054,21 +5079,23 @@ export class ArcaneWorldEngine {
         { pos: new THREE.Vector3(14, 0, -158), arch: 'boss_totem' },
         { pos: new THREE.Vector3(0, 0, -163), arch: 'boss_elemental_4' },
       ];
-      stage4Enemies.forEach((spec, idx) => {
-        if (this.difficultyTier === 0 && !spec.arch.startsWith('boss_') && idx % 3 === 1) {
-          return;
-        }
+      const finalStage4 =
+        this.difficultyTier === 0 ? this.selectAndSpaceKidsEnemies(stage4Enemies) : stage4Enemies;
+      finalStage4.forEach((spec, idx) => {
         this.spawnSingleEnemy(spec.arch, spec.pos, idx, 6);
       });
     } else if (this.labyrinthStage === 5 && stage5Specs) {
       // STAGE 5 ("Великие Катакомбы Древних"):
       // Populated with Mud Monsters (`mud_monster`), Cave Bears (`cave_bear`), Skeleton Archers (`skeleton_archer`),
       // Skeleton Hammer-Shield Warriors (`skeleton_hammer_shield`), and the Giant 3-Phase Splitting Worm Boss (`boss_worm_5_p1`)!
-      stage5Specs.enemies.forEach((spec, idx) => {
-        if (this.difficultyTier === 0 && !spec.arch.startsWith('boss_') && idx % 3 === 1) {
-          return;
-        }
-        this.spawnSingleEnemy(spec.arch, new THREE.Vector3(spec.x, 0, spec.z), idx, 8);
+      const stage5EnemyList = stage5Specs.enemies.map((spec) => ({
+        pos: new THREE.Vector3(spec.x, 0, spec.z),
+        arch: spec.arch,
+      }));
+      const finalStage5 =
+        this.difficultyTier === 0 ? this.selectAndSpaceKidsEnemies(stage5EnemyList) : stage5EnemyList;
+      finalStage5.forEach((spec, idx) => {
+        this.spawnSingleEnemy(spec.arch, spec.pos, idx, 8);
       });
     }
 
@@ -12978,6 +13005,214 @@ export class ArcaneWorldEngine {
     this.callbacks.onLootCollected(drop.reagentId, drop.amount, `Подобран лут: ${label}`);
   }
 
+  private isPointClearOfLabyrinthWalls(x: number, z: number, clearance: number): boolean {
+    if (
+      Math.abs(x) > this.labyrinthHalfWidth - Math.max(2.2, clearance) ||
+      Math.abs(z) > this.labyrinthHalfLength - Math.max(2.5, clearance)
+    ) {
+      return false;
+    }
+    for (let i = 0; i < this.labyrinthWalls.length; i++) {
+      const w = this.labyrinthWalls[i];
+      if (
+        x >= w.minX - clearance &&
+        x <= w.maxX + clearance &&
+        z >= w.minZ - clearance &&
+        z <= w.maxZ + clearance
+      ) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private findWellSpacedLabyrinthSpot(
+    bandCenterZ: number,
+    zHalfBand: number,
+    avoidSame: THREE.Vector3[],
+    avoidOther: THREE.Vector3[],
+    hazardAvoidPts: Array<{ x: number; z: number; r: number }>,
+    wallClearance: number,
+    preferSideSign: number
+  ): THREE.Vector3 | null {
+    const maxX = Math.max(8, this.labyrinthHalfWidth - 4.0);
+    const maxZ = Math.max(12, this.labyrinthHalfLength - 5.0);
+    const minBandZ = Math.max(-maxZ, bandCenterZ - zHalfBand);
+    const maxBandZ = Math.min(maxZ, bandCenterZ + zHalfBand);
+    let bestPos: THREE.Vector3 | null = null;
+    let bestScore = -Infinity;
+
+    const xStep = 4.5;
+    const zStep = 4.5;
+    for (let z = minBandZ; z <= maxBandZ; z += zStep) {
+      for (let x = -maxX; x <= maxX; x += xStep) {
+        if (!this.isPointClearOfLabyrinthWalls(x, z, wallClearance)) continue;
+
+        let blockedByHazard = false;
+        for (let h = 0; h < hazardAvoidPts.length; h++) {
+          const hz = hazardAvoidPts[h];
+          const dx = x - hz.x;
+          const dz = z - hz.z;
+          if (dx * dx + dz * dz < hz.r * hz.r) {
+            blockedByHazard = true;
+            break;
+          }
+        }
+        if (blockedByHazard) continue;
+
+        let nearestSame = 999;
+        for (let i = 0; i < avoidSame.length; i++) {
+          const d = Math.hypot(x - avoidSame[i].x, z - avoidSame[i].z);
+          if (d < nearestSame) nearestSame = d;
+        }
+        let nearestOther = 999;
+        for (let i = 0; i < avoidOther.length; i++) {
+          const d = Math.hypot(x - avoidOther[i].x, z - avoidOther[i].z);
+          if (d < nearestOther) nearestOther = d;
+        }
+        if (nearestOther < 4.5) continue;
+
+        // Prioritize maximizing distance from same-kind nodes, while also keeping clear of other nodes
+        const sideBonus = x * preferSideSign > 0 ? 1.5 : 0;
+        const score = Math.min(nearestSame, nearestOther * 1.65) + sideBonus;
+        if (score > bestScore) {
+          bestScore = score;
+          bestPos = new THREE.Vector3(x, 0, z);
+        }
+      }
+    }
+
+    if (bestPos) return bestPos;
+
+    // Fallback scan across full safe labyrinth length if narrow Z-band had no clear spots
+    for (let z = this.labyrinthGoalPos.z + 24; z <= this.labyrinthStartZ - 10; z += 6) {
+      for (let x = -maxX; x <= maxX; x += 6) {
+        if (!this.isPointClearOfLabyrinthWalls(x, z, wallClearance)) continue;
+        let nearestSame = 999;
+        for (let i = 0; i < avoidSame.length; i++) {
+          const d = Math.hypot(x - avoidSame[i].x, z - avoidSame[i].z);
+          if (d < nearestSame) nearestSame = d;
+        }
+        if (nearestSame > bestScore) {
+          bestScore = nearestSame;
+          bestPos = new THREE.Vector3(x, 0, z);
+        }
+      }
+    }
+    return bestPos;
+  }
+
+  private selectAndSpaceKidsEnemies<T extends { pos: THREE.Vector3; arch: EnemyActor['archetype'] }>(
+    specs: T[]
+  ): Array<{ pos: THREE.Vector3; arch: EnemyActor['archetype'] }> {
+    const bosses: Array<{ pos: THREE.Vector3; arch: EnemyActor['archetype'] }> = [];
+    const regular: Array<{ pos: THREE.Vector3; arch: EnemyActor['archetype'] }> = [];
+    for (let i = 0; i < specs.length; i++) {
+      const s = specs[i];
+      const copy = { pos: s.pos.clone(), arch: s.arch };
+      if (s.arch.startsWith('boss_')) {
+        bosses.push(copy);
+      } else {
+        regular.push(copy);
+      }
+    }
+
+    // Keep ~67% of regular mobs, removing tightest clusters & nearby duplicate archetypes first
+    const targetKeep = Math.max(1, Math.ceil((regular.length * 2) / 3));
+    const kept = regular.slice();
+    while (kept.length > targetKeep) {
+      let tightestScore = Infinity;
+      let pairA = 0;
+      let pairB = 1;
+      for (let i = 0; i < kept.length; i++) {
+        for (let j = i + 1; j < kept.length; j++) {
+          const rawDist = Math.hypot(kept[i].pos.x - kept[j].pos.x, kept[i].pos.z - kept[j].pos.z);
+          // Penalize nearby identical mob archetypes so repeated mobs get spaced out first
+          const effDist = kept[i].arch === kept[j].arch ? rawDist * 0.62 : rawDist;
+          if (effDist < tightestScore) {
+            tightestScore = effDist;
+            pairA = i;
+            pairB = j;
+          }
+        }
+      }
+
+      // Drop whichever member of the tightest pair sits in the denser neighborhood
+      const densityScore = (idx: number): number => {
+        let nearest1 = 999;
+        let nearest2 = 999;
+        for (let k = 0; k < kept.length; k++) {
+          if (k === idx) continue;
+          const d = Math.hypot(kept[idx].pos.x - kept[k].pos.x, kept[idx].pos.z - kept[k].pos.z);
+          if (d < nearest1) {
+            nearest2 = nearest1;
+            nearest1 = d;
+          } else if (d < nearest2) {
+            nearest2 = d;
+          }
+        }
+        return nearest1 + nearest2;
+      };
+      const dropIdx = densityScore(pairA) <= densityScore(pairB) ? pairA : pairB;
+      kept.splice(dropIdx, 1);
+    }
+
+    // Gentle open-corridor nudge for any remaining close pair (< 15m or identical archetype < 22m)
+    const nudgeDirs: Array<[number, number]> = [
+      [1, 0],
+      [-1, 0],
+      [0, 1],
+      [0, -1],
+      [0.707, 0.707],
+      [-0.707, 0.707],
+      [0.707, -0.707],
+      [-0.707, -0.707],
+    ];
+    for (let i = 0; i < kept.length; i++) {
+      let minEffDist = Infinity;
+      let closestIdx = -1;
+      for (let j = 0; j < kept.length; j++) {
+        if (i === j) continue;
+        const d = Math.hypot(kept[i].pos.x - kept[j].pos.x, kept[i].pos.z - kept[j].pos.z);
+        const eff = kept[i].arch === kept[j].arch ? d * 0.72 : d;
+        if (eff < minEffDist) {
+          minEffDist = eff;
+          closestIdx = j;
+        }
+      }
+      if (closestIdx < 0 || minEffDist >= 15.5) continue;
+
+      let bestX = kept[i].pos.x;
+      let bestZ = kept[i].pos.z;
+      let bestMinEff = minEffDist;
+      for (const distStep of [4.5, 7.5]) {
+        for (const [dx, dz] of nudgeDirs) {
+          const cx = kept[i].pos.x + dx * distStep;
+          const cz = kept[i].pos.z + dz * distStep;
+          if (!this.isPointClearOfLabyrinthWalls(cx, cz, 1.9)) continue;
+          if (Math.hypot(cx - this.labyrinthStartX, cz - this.labyrinthStartZ) < 16) continue;
+          if (cz < this.labyrinthGoalPos.z + 20) continue;
+
+          let candMinEff = Infinity;
+          for (let j = 0; j < kept.length; j++) {
+            if (i === j) continue;
+            const d = Math.hypot(cx - kept[j].pos.x, cz - kept[j].pos.z);
+            const eff = kept[i].arch === kept[j].arch ? d * 0.72 : d;
+            if (eff < candMinEff) candMinEff = eff;
+          }
+          if (candMinEff > bestMinEff + 0.5) {
+            bestMinEff = candMinEff;
+            bestX = cx;
+            bestZ = cz;
+          }
+        }
+      }
+      kept[i].pos.set(bestX, 0, bestZ);
+    }
+
+    return [...kept, ...bosses];
+  }
+
   private spawnAmbientCritters() {
     this.ambientCritters = [];
     if (!this.critterAssetCache) {
@@ -12986,63 +13221,76 @@ export class ArcaneWorldEngine {
     const isDayStage = this.isCurrentDayStage();
 
     if (isDayStage) {
-      // Daytime Flying Birds (ONLY on Day Levels 0, 1, 2 & Arena — exactly 3 spawn zones per map)
-      const zoneCenters: Array<{ x: number; z: number; halfSpan: number }> = [];
-      if (this.mapMode === 'arena') {
-        zoneCenters.push(
-          { x: -12, z: -6, halfSpan: 7.0 },
-          { x: 14, z: -2, halfSpan: 7.0 },
-          { x: 0, z: -18, halfSpan: 7.0 }
-        );
-      } else if (this.labyrinthStage === 0) {
-        // Stage 0 training room: 3 compact aerial zones inside the room
-        zoneCenters.push(
-          { x: -4.5, z: 3.0, halfSpan: 4.2 },
-          { x: 4.5, z: -1.5, halfSpan: 4.2 },
-          { x: 0.0, z: -6.5, halfSpan: 4.2 }
-        );
-      } else {
-        // Stages 1 & 2: pick 3 well-spaced walkable open areas across the labyrinth
-        const candidates: Array<{ x: number; z: number }> = [];
-        const halfW = Math.max(12, this.labyrinthHalfWidth - 5);
-        const halfL = Math.max(20, this.labyrinthHalfLength - 8);
-        const zBands = [
-          this.labyrinthStartZ - (this.labyrinthStartZ - this.labyrinthGoalPos.z) * 0.22,
-          (this.labyrinthStartZ + this.labyrinthGoalPos.z) * 0.5,
-          this.labyrinthStartZ - (this.labyrinthStartZ - this.labyrinthGoalPos.z) * 0.78,
-        ];
-        for (let b = 0; b < zBands.length; b++) {
-          const targetZ = zBands[b];
-          let bestSpot: { x: number; z: number } | null = null;
-          for (let attempt = 0; attempt < 24; attempt++) {
-            const tx = ((attempt * 19 + b * 23) % Math.max(10, Math.floor(halfW * 1.6))) - halfW * 0.8;
-            const tz = Math.max(-halfL, Math.min(halfL, targetZ + ((attempt % 5) - 2) * 3.5));
-            const blocked = this.labyrinthWalls.some(
-              (w) =>
-                tx >= w.minX - 1.5 && tx <= w.maxX + 1.5 && tz >= w.minZ - 1.5 && tz <= w.maxZ + 1.5
-            );
-            if (!blocked) {
-              bestSpot = { x: tx, z: tz };
-              break;
-            }
-          }
-          candidates.push(bestSpot ?? { x: (b - 1) * 8, z: targetZ });
-        }
-        for (const c of candidates) {
-          zoneCenters.push({ x: c.x, z: c.z, halfSpan: 7.0 }); // 14m x 14m patrol square
-        }
-      }
-
+      // Daytime Flying Birds (Day Levels 0, 1, 2 & Arena — 3 zones on Normal/Nightmare, 5 distinct well-spaced zones on Kids)
       const birdCount =
         this.difficultyTier === 0
           ? Math.ceil(AMBIENT_BIRD_ZONE_COUNT * 1.5)
           : AMBIENT_BIRD_ZONE_COUNT;
+      const zoneCenters: Array<{ x: number; z: number; halfSpan: number }> = [];
+      if (this.mapMode === 'arena') {
+        const arenaBirdZones: Array<{ x: number; z: number; halfSpan: number }> = [
+          { x: -16, z: -6, halfSpan: 6.0 },
+          { x: 16, z: -4, halfSpan: 6.0 },
+          { x: 0, z: -21, halfSpan: 6.0 },
+          { x: -14, z: 13, halfSpan: 6.0 },
+          { x: 15, z: 12, halfSpan: 6.0 },
+        ];
+        for (let i = 0; i < birdCount; i++) {
+          zoneCenters.push(arenaBirdZones[i % arenaBirdZones.length]);
+        }
+      } else if (this.labyrinthStage === 0) {
+        // Stage 0 training room: well-spaced aerial zones across the whole room
+        const stage0BirdZones: Array<{ x: number; z: number; halfSpan: number }> = [
+          { x: -12.0, z: 10.0, halfSpan: 3.6 },
+          { x: 12.0, z: 10.0, halfSpan: 3.6 },
+          { x: 0.0, z: -11.0, halfSpan: 3.6 },
+          { x: -13.0, z: -5.5, halfSpan: 3.6 },
+          { x: 13.0, z: -5.5, halfSpan: 3.6 },
+        ];
+        for (let i = 0; i < birdCount; i++) {
+          zoneCenters.push(stage0BirdZones[i % stage0BirdZones.length]);
+        }
+      } else {
+        // Stages 1 & 2: generate `birdCount` distinct, widely separated patrol zones across the entire labyrinth
+        const halfW = Math.max(12, this.labyrinthHalfWidth - 5);
+        const halfL = Math.max(20, this.labyrinthHalfLength - 8);
+        const totalSpanZ = this.labyrinthStartZ - this.labyrinthGoalPos.z;
+        const zoneHalfSpan = birdCount > 3 ? 5.5 : 7.0;
+        for (let b = 0; b < birdCount; b++) {
+          const frac = birdCount <= 1 ? 0.5 : 0.14 + (b / (birdCount - 1)) * 0.72;
+          const targetZ = this.labyrinthStartZ - totalSpanZ * frac;
+          const preferSide = b % 2 === 0 ? -1 : 1;
+          let bestSpot: { x: number; z: number } | null = null;
+          let bestScore = -Infinity;
+
+          for (let dz = -10; dz <= 10; dz += 5) {
+            const tz = Math.max(-halfL, Math.min(halfL, targetZ + dz));
+            for (let tx = -halfW * 0.85; tx <= halfW * 0.85; tx += 6) {
+              if (!this.isPointClearOfLabyrinthWalls(tx, tz, 1.6)) continue;
+              let minDistToExisting = 999;
+              for (let e = 0; e < zoneCenters.length; e++) {
+                const d = Math.hypot(tx - zoneCenters[e].x, tz - zoneCenters[e].z);
+                if (d < minDistToExisting) minDistToExisting = d;
+              }
+              const sideBonus = tx * preferSide > 0 ? 4.0 : 0;
+              const score = minDistToExisting + sideBonus - Math.abs(dz) * 0.25;
+              if (score > bestScore) {
+                bestScore = score;
+                bestSpot = { x: tx, z: tz };
+              }
+            }
+          }
+          const chosen = bestSpot ?? { x: preferSide * Math.min(18, halfW * 0.45), z: targetZ };
+          zoneCenters.push({ x: chosen.x, z: chosen.z, halfSpan: zoneHalfSpan });
+        }
+      }
+
       for (let i = 0; i < birdCount; i++) {
-        const zc = zoneCenters[i % zoneCenters.length];
+        const zc = zoneCenters[i];
         const built = buildForestBirdMesh(this.critterAssetCache);
         const startPos = new THREE.Vector3(
           zc.x + (Math.random() - 0.5) * zc.halfSpan,
-          2.8 + Math.random() * 1.4,
+          2.7 + (i % 5) * 0.42,
           zc.z + (Math.random() - 0.5) * zc.halfSpan
         );
         built.group.position.copy(startPos);
@@ -13062,7 +13310,7 @@ export class ArcaneWorldEngine {
           zoneHalfSpan: zc.halfSpan,
           targetPos: new THREE.Vector3(
             zc.x + (Math.random() * 2 - 1) * zc.halfSpan,
-            2.6 + Math.random() * 1.8,
+            2.6 + (i % 5) * 0.35 + Math.random() * 0.6,
             zc.z + (Math.random() * 2 - 1) * zc.halfSpan
           ),
           yaw: Math.random() * Math.PI * 2,
@@ -13142,7 +13390,7 @@ export class ArcaneWorldEngine {
       }
     }
 
-    // Select well-spaced wall faces across the corridor span (+50% on Kids mode)
+    // Select widely spaced, distinct wall faces across the full corridor span (+50% on Kids mode)
     const chosenWalls: typeof wallCandidates = [];
     const scarabCount =
       this.difficultyTier === 0
@@ -13150,12 +13398,45 @@ export class ArcaneWorldEngine {
         : AMBIENT_SCARAB_ZONE_COUNT;
     if (wallCandidates.length > 0) {
       wallCandidates.sort((a, b) => b.origin.z - a.origin.z);
+      const maxCandZ = wallCandidates[0].origin.z;
+      const minCandZ = wallCandidates[wallCandidates.length - 1].origin.z;
+      const spanCandZ = Math.max(1, maxCandZ - minCandZ);
+      const usedIdx = new Set<number>();
+
       for (let i = 0; i < scarabCount; i++) {
-        const idx = Math.min(
-          wallCandidates.length - 1,
-          Math.floor(((i + 0.5) / scarabCount) * wallCandidates.length)
-        );
-        chosenWalls.push(wallCandidates[idx]);
+        const bandTargetZ =
+          scarabCount <= 1
+            ? (maxCandZ + minCandZ) * 0.5
+            : maxCandZ - ((i + 0.5) / scarabCount) * spanCandZ;
+        const preferSide = i % 2 === 0 ? -1 : 1;
+        let bestIdx = -1;
+        let bestScore = -Infinity;
+
+        for (let c = 0; c < wallCandidates.length; c++) {
+          if (usedIdx.has(c)) continue;
+          const cand = wallCandidates[c];
+          let minDistToChosen = 999;
+          for (let j = 0; j < chosenWalls.length; j++) {
+            const d = Math.hypot(
+              cand.origin.x - chosenWalls[j].origin.x,
+              cand.origin.z - chosenWalls[j].origin.z
+            );
+            if (d < minDistToChosen) minDistToChosen = d;
+          }
+          // Strongly penalize walls within 12m (especially opposite faces of the same wall!)
+          const zPenalty = Math.abs(cand.origin.z - bandTargetZ) * 0.45;
+          const sideBonus = cand.origin.x * preferSide > 0 ? 5.0 : 0;
+          const spacingScore = minDistToChosen < 12 ? minDistToChosen * 4 - 120 : Math.min(minDistToChosen, 55);
+          const score = spacingScore + sideBonus - zPenalty;
+          if (score > bestScore) {
+            bestScore = score;
+            bestIdx = c;
+          }
+        }
+        if (bestIdx >= 0) {
+          usedIdx.add(bestIdx);
+          chosenWalls.push(wallCandidates[bestIdx]);
+        }
       }
     }
 
