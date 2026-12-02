@@ -271,6 +271,8 @@ export type EliteAffixId = 'swift' | 'vampiric' | 'explosive' | 'stone';
 export interface EliteAffixDef {
   id: EliteAffixId;
   prefix: string;
+  tag: string;
+  color: string;
   ringColorHex: string;
   ringColorInt: number;
   description: string;
@@ -287,6 +289,8 @@ export const ELITE_AFFIX_DEFS: Record<EliteAffixId, EliteAffixDef> = {
   swift: {
     id: 'swift',
     prefix: 'Стремительный',
+    tag: '⚡ БЫСТРЫЙ (+скорость)',
+    color: '#38bdf8',
     ringColorHex: '#38bdf8',
     ringColorInt: 0x38bdf8,
     description: 'Ускоренное передвижение (+32%)',
@@ -294,6 +298,8 @@ export const ELITE_AFFIX_DEFS: Record<EliteAffixId, EliteAffixDef> = {
   vampiric: {
     id: 'vampiric',
     prefix: 'Вампир',
+    tag: '🩸 ВАМПИР (хил ударом)',
+    color: '#ef4444',
     ringColorHex: '#ef4444',
     ringColorInt: 0xef4444,
     description: 'Исцеляется на 25% от нанесённого урона',
@@ -301,6 +307,8 @@ export const ELITE_AFFIX_DEFS: Record<EliteAffixId, EliteAffixDef> = {
   explosive: {
     id: 'explosive',
     prefix: 'Взрывной',
+    tag: '💥 ВЗРЫВНОЙ (бум в конце)',
+    color: '#f97316',
     ringColorHex: '#f97316',
     ringColorInt: 0xf97316,
     description: 'Взрывается через 1.5с после смерти (28 ур.)',
@@ -308,11 +316,33 @@ export const ELITE_AFFIX_DEFS: Record<EliteAffixId, EliteAffixDef> = {
   stone: {
     id: 'stone',
     prefix: 'Каменный',
-    ringColorHex: '#a8a29e',
-    ringColorInt: 0xa8a29e,
-    description: 'Повышенная прочность (+50% ОЗ)',
+    tag: '🪨 КАМЕННЫЙ (броня + ОЗ)',
+    color: '#cbd5e1',
+    ringColorHex: '#cbd5e1',
+    ringColorInt: 0xcbd5e1,
+    description: 'Каменная броня и повышенный запас ОЗ (×2.6)',
   },
 };
+
+const SHORT_ENEMY_NAMES: Record<string, string> = {
+  rat_swarmer: 'Крыса',
+  wild_boar: 'Кабан',
+  dark_kiter: 'Аколит',
+  frost_charger: 'Ледяной Страж',
+  sky_dive_gargoyle: 'Горгулья',
+  storm_harpy_shooter: 'Гарпия',
+  fire_demon: 'Демон',
+  water_monster: 'Водяной',
+  stone_crusher: 'Крушитель',
+  mud_monster: 'Грязевик',
+  cave_bear: 'Медведь',
+  skeleton_archer: 'Лучник',
+  skeleton_hammer_shield: 'Молотобоец',
+};
+
+export function getShortEnemyName(archetype: string): string {
+  return SHORT_ENEMY_NAMES[archetype] ?? archetype;
+}
 
 export const ELITE_SPAWN_CHANCE = 1 / 9;
 export const ELITE_EXPLOSIVE_DELAY_SEC = 1.5;

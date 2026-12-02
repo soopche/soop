@@ -48,6 +48,7 @@ import {
   EliteAffixId,
   ELITE_AFFIX_IDS,
   ELITE_AFFIX_DEFS,
+  getShortEnemyName,
   ELITE_SPAWN_CHANCE,
   ELITE_EXPLOSIVE_DELAY_SEC,
   ELITE_EXPLOSIVE_RADIUS_M,
@@ -657,6 +658,7 @@ interface EnemyActor {
   stage0Phase?: 1 | 2 | 3 | 4;
   isElite?: boolean;
   eliteAffix?: EliteAffixId | null;
+  eliteFxPivot?: THREE.Group;
 }
 
 interface SpellProjectile {
@@ -1016,9 +1018,16 @@ export class ArcaneWorldEngine {
   private dashInvulnTimer = 0;
   private readonly dashDir = new THREE.Vector3(0, 0, -1);
 
-  // Shared Elite Mob visual assets (1 shared ring geo + 4 flat MeshBasicMaterials, NO PointLights/shadows)
+  // Shared Elite Mob visual assets (cached low-poly geos/mats, flatShading, NO PointLights/shadows)
   private eliteRingGeo: THREE.RingGeometry | null = null;
   private eliteRingMats: Record<EliteAffixId, THREE.MeshBasicMaterial> | null = null;
+  private eliteSwiftConeGeo: THREE.ConeGeometry | null = null;
+  private eliteSwiftMat: THREE.MeshBasicMaterial | null = null;
+  private eliteGemOctaGeo: THREE.OctahedronGeometry | null = null;
+  private eliteVampiricMat: THREE.MeshBasicMaterial | null = null;
+  private eliteExplosiveMat: THREE.MeshBasicMaterial | null = null;
+  private eliteStoneSlabGeo: THREE.BoxGeometry | null = null;
+  private eliteStoneMat: THREE.MeshStandardMaterial | null = null;
   private eliteExplosionRingGeo: THREE.RingGeometry | null = null;
   private eliteExplosionFillGeo: THREE.CircleGeometry | null = null;
   private eliteExplosionRingMat: THREE.MeshBasicMaterial | null = null;
@@ -1318,38 +1327,58 @@ export class ArcaneWorldEngine {
     this.lootAssetCache = createLootAssetCache();
     this.critterAssetCache = createCritterAssetCache();
 
-    // Pre-create shared flat unlit Elite Mob rings & Explosive Death warning assets (NO PointLight, NO shadow)
-    this.eliteRingGeo = new THREE.RingGeometry(0.95, 1.25, 16);
+    // Pre-create shared flat unlit Elite Mob rings, orbiting affix visuals & Explosive Death warning assets (NO PointLight, NO shadow)
+    this.eliteRingGeo = new THREE.RingGeometry(1.05, 1.42, 16);
     this.eliteRingMats = {
       swift: new THREE.MeshBasicMaterial({
         color: ELITE_AFFIX_DEFS.swift.ringColorInt,
         transparent: true,
-        opacity: 0.82,
+        opacity: 0.85,
         side: THREE.DoubleSide,
         depthWrite: false,
       }),
       vampiric: new THREE.MeshBasicMaterial({
         color: ELITE_AFFIX_DEFS.vampiric.ringColorInt,
         transparent: true,
-        opacity: 0.82,
+        opacity: 0.85,
         side: THREE.DoubleSide,
         depthWrite: false,
       }),
       explosive: new THREE.MeshBasicMaterial({
         color: ELITE_AFFIX_DEFS.explosive.ringColorInt,
         transparent: true,
-        opacity: 0.82,
+        opacity: 0.85,
         side: THREE.DoubleSide,
         depthWrite: false,
       }),
       stone: new THREE.MeshBasicMaterial({
         color: ELITE_AFFIX_DEFS.stone.ringColorInt,
         transparent: true,
-        opacity: 0.82,
+        opacity: 0.85,
         side: THREE.DoubleSide,
         depthWrite: false,
       }),
     };
+    this.eliteSwiftConeGeo = new THREE.ConeGeometry(0.14, 0.56, 5);
+    this.eliteSwiftMat = new THREE.MeshBasicMaterial({
+      color: 0x38bdf8,
+      transparent: true,
+      opacity: 0.92,
+    });
+    this.eliteGemOctaGeo = new THREE.OctahedronGeometry(0.22, 0);
+    this.eliteVampiricMat = new THREE.MeshBasicMaterial({
+      color: 0xef4444,
+    });
+    this.eliteExplosiveMat = new THREE.MeshBasicMaterial({
+      color: 0xffa726,
+    });
+    this.eliteStoneSlabGeo = new THREE.BoxGeometry(0.42, 0.55, 0.16);
+    this.eliteStoneMat = new THREE.MeshStandardMaterial({
+      color: 0x94a3b8,
+      roughness: 0.85,
+      metalness: 0.18,
+      flatShading: true,
+    });
     this.eliteExplosionRingGeo = new THREE.RingGeometry(
       ELITE_EXPLOSIVE_RADIUS_M - 0.35,
       ELITE_EXPLOSIVE_RADIUS_M,
@@ -7144,7 +7173,8 @@ export class ArcaneWorldEngine {
    */
   private createEnemyMesh(
     archetype: EnemyActor['archetype'],
-    name: string
+    name: string,
+    eliteAffix?: EliteAffixId | null
   ): {
     group: THREE.Group;
     telegraphMesh: THREE.Mesh;
@@ -9898,12 +9928,13 @@ export class ArcaneWorldEngine {
     }
 
     // Overhead Name + Dynamic HP Bar Sprite directly on the enemy/boss in 3D space
+    const isElitePlate = Boolean(eliteAffix);
     const hpBarCanvas = document.createElement('canvas');
-    hpBarCanvas.width = 320;
-    hpBarCanvas.height = 72;
+    hpBarCanvas.width = isElitePlate ? 384 : 320;
+    hpBarCanvas.height = isElitePlate ? 104 : 72;
     const hpBarTexture = new THREE.CanvasTexture(hpBarCanvas);
     hpBarTexture.colorSpace = THREE.SRGBColorSpace;
-    this.drawEnemyHpBarCanvas(hpBarCanvas, hpBarTexture, name, 1, 1);
+    this.drawEnemyHpBarCanvas(hpBarCanvas, hpBarTexture, name, 1, 1, eliteAffix);
 
     const spriteMat = new THREE.SpriteMaterial({
       map: hpBarTexture,
@@ -9917,13 +9948,16 @@ export class ArcaneWorldEngine {
       archetype === 'boss_mage_3' ||
       archetype === 'boss_elemental_4' ||
       isStage5WormBossArchetype(archetype);
-    sprite.scale.set(
-      isBossUnit ? 4.4 : isFlying ? 3.1 : 2.6,
-      isBossUnit ? 1.05 : isFlying ? 0.76 : 0.65,
-      1
-    );
-    sprite.position.set(
-      0,
+    if (isElitePlate) {
+      sprite.scale.set(3.5, 0.96, 1);
+    } else {
+      sprite.scale.set(
+        isBossUnit ? 4.4 : isFlying ? 3.1 : 2.6,
+        isBossUnit ? 1.05 : isFlying ? 0.76 : 0.65,
+        1
+      );
+    }
+    const baseSpriteY =
       archetype === 'boss_worm_5_p1'
         ? 4.2
         : archetype === 'boss_worm_5_p2_fire' || archetype === 'boss_worm_5_p2_melee'
@@ -9950,11 +9984,12 @@ export class ArcaneWorldEngine {
         ? 3.55
         : archetype === 'frost_charger'
         ? 3.6
+        : archetype === 'dark_kiter'
+        ? 3.45
         : isFlying
         ? 2.35
-        : 2.85,
-      0
-    );
+        : 2.85;
+    sprite.position.set(0, baseSpriteY + (isElitePlate ? 0.42 : 0), 0);
     group.add(sprite);
 
     return {
@@ -9974,12 +10009,62 @@ export class ArcaneWorldEngine {
     tex: THREE.CanvasTexture,
     name: string,
     hp: number,
-    maxHp: number
+    maxHp: number,
+    eliteAffix?: EliteAffixId | null
   ) {
     const ctx = canvas.getContext('2d')!;
     const w = canvas.width;
     const h = canvas.height;
     ctx.clearRect(0, 0, w, h);
+
+    if (eliteAffix) {
+      const affixDef = ELITE_AFFIX_DEFS[eliteAffix];
+      ctx.save();
+      ctx.fillStyle = 'rgba(9, 8, 15, 0.92)';
+      ctx.strokeStyle = affixDef.color;
+      ctx.lineWidth = 4;
+      ctx.shadowColor = affixDef.color;
+      ctx.shadowBlur = 8;
+      ctx.beginPath();
+      ctx.roundRect(5, 5, w - 10, h - 10, 12);
+      ctx.fill();
+      ctx.stroke();
+      ctx.restore();
+
+      // Line 1: Affix tag with combat clue in affix color (clamped so it never overflows)
+      ctx.fillStyle = affixDef.color;
+      ctx.font = 'bold 19px "Plus Jakarta Sans", sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText(affixDef.tag, w / 2, 26, w - 24);
+
+      // Line 2: Short enemy name (+ [🛡️ ЩИТ] if shielded) in crisp white
+      ctx.fillStyle = '#ffffff';
+      ctx.font = 'bold 17px "Plus Jakarta Sans", sans-serif';
+      ctx.fillText(name, w / 2, 50, w - 24);
+
+      // Line 3: Thick HP bar (y = 62..88) with golden/affix trim
+      const barX = 18;
+      const barY = 62;
+      const barW = w - 36;
+      const barH = 26;
+      ctx.fillStyle = '#1e293b';
+      ctx.fillRect(barX, barY, barW, barH);
+
+      const ratio = Math.max(0, Math.min(1, hp / (maxHp || 1)));
+      ctx.fillStyle = ratio > 0.4 ? '#dc2626' : '#f59e0b';
+      ctx.fillRect(barX, barY, Math.round(barW * ratio), barH);
+
+      ctx.strokeStyle = affixDef.color;
+      ctx.lineWidth = 1.5;
+      ctx.strokeRect(barX, barY, barW, barH);
+
+      ctx.fillStyle = '#ffffff';
+      ctx.font = 'bold 15px "Plus Jakarta Sans", sans-serif';
+      ctx.fillText(`♥ ${Math.max(0, Math.round(hp))} / ${maxHp}`, w / 2, barY + 18, barW - 12);
+
+      tex.needsUpdate = true;
+      return;
+    }
 
     ctx.fillStyle = 'rgba(9, 8, 15, 0.88)';
     ctx.strokeStyle = 'rgba(239, 68, 68, 0.85)';
@@ -9992,7 +10077,7 @@ export class ArcaneWorldEngine {
     ctx.fillStyle = '#f8fafc';
     ctx.font = 'bold 17px "Plus Jakarta Sans", sans-serif';
     ctx.textAlign = 'center';
-    ctx.fillText(`${name}`, w / 2, 26);
+    ctx.fillText(`${name}`, w / 2, 26, w - 20);
 
     // HP Bar track with numeric HP right on the bar
     const barX = 18;
@@ -10008,7 +10093,7 @@ export class ArcaneWorldEngine {
 
     ctx.fillStyle = '#ffffff';
     ctx.font = 'bold 14px "Plus Jakarta Sans", sans-serif';
-    ctx.fillText(`♥ ${Math.max(0, Math.round(hp))} / ${maxHp}`, w / 2, barY + 16);
+    ctx.fillText(`♥ ${Math.max(0, Math.round(hp))} / ${maxHp}`, w / 2, barY + 16, barW - 8);
 
     tex.needsUpdate = true;
   }
@@ -10117,13 +10202,12 @@ export class ArcaneWorldEngine {
         : null);
     const isElite = eliteAffix !== null;
 
-    const maxHp =
-      eliteAffix === 'stone'
-        ? Math.round(scaledStats.maxHp * 1.5)
-        : scaledStats.maxHp;
-    const displayName = isElite
-      ? `[Элита] ${ELITE_AFFIX_DEFS[eliteAffix].prefix} ${nameMap[arch]}`
-      : nameMap[arch];
+    const eliteHpMult = isElite ? (eliteAffix === 'stone' ? 2.6 : 1.85) : 1.0;
+    const effectiveBaseMaxHp = isElite ? Math.round(baseMaxHp * eliteHpMult) : baseMaxHp;
+    const maxHp = isElite
+      ? Math.round(scaledStats.maxHp * eliteHpMult)
+      : scaledStats.maxHp;
+    const displayName = isElite ? getShortEnemyName(arch) : nameMap[arch];
 
     const {
       group,
@@ -10134,9 +10218,11 @@ export class ArcaneWorldEngine {
       hpBarCanvas,
       hpBarTexture,
       animParts,
-    } = this.createEnemyMesh(arch, displayName);
-    if (isElite) {
-      group.scale.multiplyScalar(1.25);
+    } = this.createEnemyMesh(arch, displayName, eliteAffix);
+
+    let eliteFxPivot: THREE.Group | undefined;
+    if (isElite && eliteAffix) {
+      group.scale.multiplyScalar(1.32);
       if (this.eliteRingGeo && this.eliteRingMats) {
         const ring = new THREE.Mesh(this.eliteRingGeo, this.eliteRingMats[eliteAffix]);
         ring.rotation.x = -Math.PI / 2;
@@ -10147,6 +10233,54 @@ export class ArcaneWorldEngine {
         ring.userData.sharedEliteAsset = true;
         group.add(ring);
       }
+
+      // Low-poly orbiting affix visuals (cached shared geometries/materials, NO PointLights, NO shadows)
+      eliteFxPivot = new THREE.Group();
+      eliteFxPivot.position.y = isFlying ? 0.2 : 1.35;
+      if (eliteAffix === 'swift' && this.eliteSwiftConeGeo && this.eliteSwiftMat) {
+        for (let k = 0; k < 3; k++) {
+          const ang = (k / 3) * Math.PI * 2;
+          const streak = new THREE.Mesh(this.eliteSwiftConeGeo, this.eliteSwiftMat);
+          streak.position.set(Math.cos(ang) * 1.15, (k - 1) * 0.14, Math.sin(ang) * 1.15);
+          streak.rotation.set(Math.PI * 0.5, 0, -ang);
+          streak.castShadow = false;
+          streak.receiveShadow = false;
+          streak.userData.sharedEliteAsset = true;
+          eliteFxPivot.add(streak);
+        }
+      } else if (eliteAffix === 'vampiric' && this.eliteGemOctaGeo && this.eliteVampiricMat) {
+        for (let k = 0; k < 3; k++) {
+          const ang = (k / 3) * Math.PI * 2;
+          const gem = new THREE.Mesh(this.eliteGemOctaGeo, this.eliteVampiricMat);
+          gem.position.set(Math.cos(ang) * 1.15, 0.12 * (k % 2 === 0 ? 1 : -1), Math.sin(ang) * 1.15);
+          gem.castShadow = false;
+          gem.receiveShadow = false;
+          gem.userData.sharedEliteAsset = true;
+          eliteFxPivot.add(gem);
+        }
+      } else if (eliteAffix === 'explosive' && this.eliteGemOctaGeo && this.eliteExplosiveMat) {
+        for (let k = 0; k < 3; k++) {
+          const ang = (k / 3) * Math.PI * 2;
+          const magma = new THREE.Mesh(this.eliteGemOctaGeo, this.eliteExplosiveMat);
+          magma.position.set(Math.cos(ang) * 1.15, 0.12 * (k % 2 === 0 ? 1 : -1), Math.sin(ang) * 1.15);
+          magma.castShadow = false;
+          magma.receiveShadow = false;
+          magma.userData.sharedEliteAsset = true;
+          eliteFxPivot.add(magma);
+        }
+      } else if (eliteAffix === 'stone' && this.eliteStoneSlabGeo && this.eliteStoneMat) {
+        for (let k = 0; k < 4; k++) {
+          const ang = (k / 4) * Math.PI * 2;
+          const slab = new THREE.Mesh(this.eliteStoneSlabGeo, this.eliteStoneMat);
+          slab.position.set(Math.cos(ang) * 1.25, 0, Math.sin(ang) * 1.25);
+          slab.rotation.y = -ang + Math.PI * 0.5;
+          slab.castShadow = false;
+          slab.receiveShadow = false;
+          slab.userData.sharedEliteAsset = true;
+          eliteFxPivot.add(slab);
+        }
+      }
+      group.add(eliteFxPivot);
     }
     const spawnPos = pos.clone();
     if (this.mapMode === 'labyrinth') {
@@ -10154,7 +10288,7 @@ export class ArcaneWorldEngine {
     }
     spawnPos.y = flyHeight;
     group.position.copy(spawnPos);
-    this.drawEnemyHpBarCanvas(hpBarCanvas, hpBarTexture, displayName, maxHp, maxHp);
+    this.drawEnemyHpBarCanvas(hpBarCanvas, hpBarTexture, displayName, maxHp, maxHp, eliteAffix);
     this.worldContentGroup.add(group);
 
     const speedScale = this.mapMode === 'labyrinth' ? 0.68 : 1.0;
@@ -10222,7 +10356,7 @@ export class ArcaneWorldEngine {
       shieldBarrierMesh,
       hpBarCanvas,
       hpBarTexture,
-      baseMaxHp,
+      baseMaxHp: effectiveBaseMaxHp,
       hp: maxHp,
       maxHp,
       speed:
@@ -10273,6 +10407,7 @@ export class ArcaneWorldEngine {
       hasSplitWorm: false,
       isElite,
       eliteAffix,
+      eliteFxPivot,
     };
     this.enemies.push(actor);
     return actor;
@@ -10349,9 +10484,10 @@ export class ArcaneWorldEngine {
         this.drawEnemyHpBarCanvas(
           enemy.hpBarCanvas,
           enemy.hpBarTexture,
-          enemy.name,
+          formatEnemyDisplayName(enemy.name, enemy.shieldGuardActive),
           enemy.hp,
-          enemy.maxHp
+          enemy.maxHp,
+          enemy.eliteAffix
         );
       }
     }
@@ -15458,6 +15594,21 @@ export class ArcaneWorldEngine {
         }
       }
 
+      if (enemy.eliteFxPivot) {
+        if (enemy.state === 'ko') {
+          enemy.eliteFxPivot.visible = false;
+        } else {
+          enemy.eliteFxPivot.rotation.y += dt * (enemy.eliteAffix === 'swift' ? 4.2 : 1.9);
+          if (enemy.eliteAffix === 'explosive') {
+            const magmaPulse = 1 + Math.sin(enemy.animPhase * 6) * 0.22;
+            const children = enemy.eliteFxPivot.children;
+            for (let c = 0; c < children.length; c++) {
+              children[c].scale.setScalar(magmaPulse);
+            }
+          }
+        }
+      }
+
       if (enemy.hitFlashTimer > 0) {
         enemy.hitFlashTimer = Math.max(0, enemy.hitFlashTimer - dt);
       }
@@ -15954,7 +16105,8 @@ export class ArcaneWorldEngine {
             enemy.hpBarTexture,
             formatEnemyDisplayName(enemy.name, enemy.shieldGuardActive),
             enemy.hp,
-            enemy.maxHp
+            enemy.maxHp,
+            enemy.eliteAffix
           );
           if (enemy.shieldGuardActive) {
             this.spawnParticles(_v1.copy(enemy.position).setY(1.2), 0x38bdf8, 16, 4.2);
@@ -17405,7 +17557,8 @@ export class ArcaneWorldEngine {
       enemy.hpBarTexture,
       formatEnemyDisplayName(enemy.name, enemy.shieldGuardActive),
       enemy.hp,
-      enemy.maxHp
+      enemy.maxHp,
+      enemy.eliteAffix
     );
 
     // Broadcast shared enemy/boss hit to co-op partner in 'shared' Labyrinth mode!
@@ -17453,6 +17606,9 @@ export class ArcaneWorldEngine {
     if (isKill) {
       enemy.state = 'ko';
       enemy.koTimer = 0.42;
+      if (enemy.eliteFxPivot) {
+        enemy.eliteFxPivot.visible = false;
+      }
       if (enemy.burrowWarningRing) {
         enemy.burrowWarningRing.visible = false;
       }
@@ -17548,7 +17704,10 @@ export class ArcaneWorldEngine {
         }
         if (stageArtifacts.length > 0 && Math.random() < ELITE_ARTIFACT_DROP_CHANCE) {
           const pickedArt = stageArtifacts[Math.floor(Math.random() * stageArtifacts.length)];
-          this.callbacks.onEliteArtifactDrop?.(pickedArt, enemy.name);
+          const eliteDropLabel = enemy.eliteAffix
+            ? `[Элита] ${ELITE_AFFIX_DEFS[enemy.eliteAffix].prefix} ${enemy.name}`
+            : enemy.name;
+          this.callbacks.onEliteArtifactDrop?.(pickedArt, eliteDropLabel);
         } else {
           const rarePoolLen = RARE_UPGRADE_REAGENTS.length + TROPHY_UPGRADE_REAGENTS.length;
           const rIdx = Math.floor(Math.random() * rarePoolLen);
@@ -17697,7 +17856,8 @@ export class ArcaneWorldEngine {
           attacker.hpBarTexture,
           formatEnemyDisplayName(attacker.name, attacker.shieldGuardActive),
           attacker.hp,
-          attacker.maxHp
+          attacker.maxHp,
+          attacker.eliteAffix
         );
         this.spawnParticles(_v1.copy(attacker.position).setY(1.3), 0xef4444, 12, 4.2);
       }
@@ -18546,6 +18706,20 @@ export class ArcaneWorldEngine {
       }
       this.eliteRingMats = null;
     }
+    this.eliteSwiftConeGeo?.dispose();
+    this.eliteSwiftConeGeo = null;
+    this.eliteSwiftMat?.dispose();
+    this.eliteSwiftMat = null;
+    this.eliteGemOctaGeo?.dispose();
+    this.eliteGemOctaGeo = null;
+    this.eliteVampiricMat?.dispose();
+    this.eliteVampiricMat = null;
+    this.eliteExplosiveMat?.dispose();
+    this.eliteExplosiveMat = null;
+    this.eliteStoneSlabGeo?.dispose();
+    this.eliteStoneSlabGeo = null;
+    this.eliteStoneMat?.dispose();
+    this.eliteStoneMat = null;
     this.eliteExplosionRingGeo?.dispose();
     this.eliteExplosionRingGeo = null;
     this.eliteExplosionFillGeo?.dispose();
