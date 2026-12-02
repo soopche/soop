@@ -1035,8 +1035,10 @@ export class ArcaneWorldEngine {
   private eliteExplosions: Array<{
     x: number;
     z: number;
-    timer: number;
-    maxTimer: number;
+    radius: number;
+    damage: number;
+    remainingSec: number;
+    maxSec: number;
     group: THREE.Group;
     ringMesh: THREE.Mesh;
     fillMesh: THREE.Mesh;
@@ -1379,12 +1381,9 @@ export class ArcaneWorldEngine {
       metalness: 0.18,
       flatShading: true,
     });
-    this.eliteExplosionRingGeo = new THREE.RingGeometry(
-      ELITE_EXPLOSIVE_RADIUS_M - 0.35,
-      ELITE_EXPLOSIVE_RADIUS_M,
-      24
-    );
-    this.eliteExplosionFillGeo = new THREE.CircleGeometry(ELITE_EXPLOSIVE_RADIUS_M, 24);
+    // Unit-radius cached death-explosion floor telegraphs (scaled per explosion radius, NO PointLight/shadow)
+    this.eliteExplosionRingGeo = new THREE.RingGeometry(0.92, 1.0, 24);
+    this.eliteExplosionFillGeo = new THREE.CircleGeometry(1.0, 24);
     this.eliteExplosionRingMat = new THREE.MeshBasicMaterial({
       color: 0xf97316,
       transparent: true,
@@ -10031,9 +10030,9 @@ export class ArcaneWorldEngine {
       ctx.stroke();
       ctx.restore();
 
-      // Line 1: Affix tag with combat clue in affix color (clamped so it never overflows)
+      // Line 1: Clean short affix tag in affix color (clamped so it never overflows)
       ctx.fillStyle = affixDef.color;
-      ctx.font = 'bold 19px "Plus Jakarta Sans", sans-serif';
+      ctx.font = 'bold 20px "Plus Jakarta Sans", sans-serif';
       ctx.textAlign = 'center';
       ctx.fillText(affixDef.tag, w / 2, 26, w - 24);
 
@@ -10191,14 +10190,17 @@ export class ArcaneWorldEngine {
     );
 
     // Roll ~1/9 regular non-boss, non-totem, non-Stage-0 mobs as Elite with a random affix (disabled on Kids mode)
+    // Fire Demons already explode on death, so never roll 'explosive' on them
     const canBeElite =
       this.difficultyTier !== 0 &&
       !arch.startsWith('boss_') &&
       !(this.mapMode === 'labyrinth' && this.labyrinthStage === 0);
+    const eligibleAffixes: readonly EliteAffixId[] =
+      arch === 'fire_demon' ? ['swift', 'vampiric', 'stone'] : ELITE_AFFIX_IDS;
     const eliteAffix: EliteAffixId | null =
       forceEliteAffix ??
       (canBeElite && Math.random() < ELITE_SPAWN_CHANCE
-        ? ELITE_AFFIX_IDS[Math.floor(Math.random() * ELITE_AFFIX_IDS.length)]
+        ? eligibleAffixes[Math.floor(Math.random() * eligibleAffixes.length)]
         : null);
     const isElite = eliteAffix !== null;
 
@@ -12804,7 +12806,12 @@ export class ArcaneWorldEngine {
     return true;
   }
 
-  private spawnEliteDeathExplosion(x: number, z: number) {
+  private spawnDeathExplosion(
+    origin: THREE.Vector3,
+    radius: number,
+    damage: number,
+    fuseSec = 1.0
+  ) {
     if (
       !this.eliteExplosionRingGeo ||
       !this.eliteExplosionFillGeo ||
@@ -12814,7 +12821,8 @@ export class ArcaneWorldEngine {
       return;
     }
     const group = new THREE.Group();
-    group.position.set(x, 0.06, z);
+    group.position.set(origin.x, 0.06, origin.z);
+    group.scale.setScalar(radius);
 
     const ringMesh = new THREE.Mesh(this.eliteExplosionRingGeo, this.eliteExplosionRingMat);
     ringMesh.rotation.x = -Math.PI / 2;
@@ -12834,18 +12842,20 @@ export class ArcaneWorldEngine {
     group.add(fillMesh, ringMesh);
     this.worldContentGroup.add(group);
     this.eliteExplosions.push({
-      x,
-      z,
-      timer: ELITE_EXPLOSIVE_DELAY_SEC,
-      maxTimer: ELITE_EXPLOSIVE_DELAY_SEC,
+      x: origin.x,
+      z: origin.z,
+      radius,
+      damage,
+      remainingSec: fuseSec,
+      maxSec: fuseSec,
       group,
       ringMesh,
       fillMesh,
     });
     this.lastCastBanner = {
-      spellName: '💥 Взрывная элита! Отойдите из оранжевого круга (1.5с)!',
+      spellName: `💥 Взрыв после смерти! Отойдите из оранжевого круга (${fuseSec.toFixed(1)}с)!`,
       qualityPercent: 100,
-      damage: ELITE_EXPLOSIVE_DAMAGE,
+      damage,
       detail: '',
       color: '#f97316',
       timestamp: performance.now(),
@@ -14538,24 +14548,33 @@ export class ArcaneWorldEngine {
       }
     }
 
-    // Update Explosive Elite post-death warning circles (zero per-frame allocations)
+    // Update post-death explosions (Explosive Elites & Fire Demons — zero per-frame allocations)
     for (let i = this.eliteExplosions.length - 1; i >= 0; i--) {
       const exp = this.eliteExplosions[i];
-      exp.timer -= dt;
-      if (exp.timer <= 0) {
+      exp.remainingSec -= dt;
+      if (exp.remainingSec <= 0) {
         this.worldContentGroup.remove(exp.group);
         this.eliteExplosions.splice(i, 1);
         _v1.set(exp.x, 0.5, exp.z);
         this.spawnParticles(_v1, 0xf97316, 26, 7.5);
-        this.spawnParticles(_v1, 0xfde047, 14, 6.0);
+        this.spawnParticles(_v1, 0xfde047, 16, 6.2);
         audioEngine.playFireTrapSound();
         const distToExp = Math.hypot(this.playerPos.x - exp.x, this.playerPos.z - exp.z);
-        if (distToExp <= ELITE_EXPLOSIVE_RADIUS_M && this.mode === 'playing') {
-          if (this.damagePlayer(ELITE_EXPLOSIVE_DAMAGE)) {
+        if (
+          this.mode === 'playing' &&
+          this.hp > 0 &&
+          !this.isDowned &&
+          distToExp <= exp.radius &&
+          this.dashInvulnTimer <= 0 &&
+          !this.testInvulnerable
+        ) {
+          if (this.damagePlayer(exp.damage)) {
+            this.tookDamageThisStage = true;
+            this.cameraTrauma = Math.min(1, this.cameraTrauma + 0.25);
             this.lastCastBanner = {
-              spellName: `💥 Взрыв Элиты! -${ELITE_EXPLOSIVE_DAMAGE} ОЗ!`,
+              spellName: `💥 Взрыв после смерти: -${exp.damage} ОЗ`,
               qualityPercent: 100,
-              damage: ELITE_EXPLOSIVE_DAMAGE,
+              damage: exp.damage,
               detail: '',
               color: '#f97316',
               timestamp: performance.now(),
@@ -14563,10 +14582,16 @@ export class ArcaneWorldEngine {
           }
         }
       } else {
-        const progress = 1 - exp.timer / exp.maxTimer;
-        const pulse = 0.88 + Math.sin(progress * Math.PI * 10) * 0.12;
+        const progress = Math.max(0, Math.min(1, 1 - exp.remainingSec / exp.maxSec));
+        const pulse = 0.9 + Math.sin(progress * Math.PI * 10) * 0.1;
         exp.fillMesh.scale.setScalar(Math.max(0.15, progress));
         exp.ringMesh.scale.setScalar(pulse);
+        if (this.eliteExplosionFillMat) {
+          this.eliteExplosionFillMat.opacity = 0.2 + progress * 0.26;
+        }
+        if (this.eliteExplosionRingMat) {
+          this.eliteExplosionRingMat.opacity = 0.72 + Math.sin(progress * Math.PI * 10) * 0.22;
+        }
       }
     }
 
@@ -17685,10 +17710,23 @@ export class ArcaneWorldEngine {
           'dark_core_shard'
         );
       }
+      // Post-death explosions (triggered once on first kill): Explosive Elites (4.8m, 55 base) & all Fire Demons (4.2m, 35 base)
+      if (enemy.eliteAffix === 'explosive') {
+        this.spawnDeathExplosion(
+          enemy.position,
+          ELITE_EXPLOSIVE_RADIUS_M,
+          this.getScaledEnemyDamage(ELITE_EXPLOSIVE_DAMAGE),
+          ELITE_EXPLOSIVE_DELAY_SEC
+        );
+      } else if (enemy.archetype === 'fire_demon') {
+        this.spawnDeathExplosion(
+          enemy.position,
+          4.2,
+          this.getScaledEnemyDamage(35),
+          1.0
+        );
+      }
       if (enemy.isElite) {
-        if (enemy.eliteAffix === 'explosive') {
-          this.spawnEliteDeathExplosion(enemy.position.x, enemy.position.z);
-        }
         // Guaranteed Elite Reward: 35% stage-appropriate wearable artifact OR 65% rare/trophy upgrade reagent
         const stageForPool = (this.labyrinthStage === 0 ? 1 : this.labyrinthStage) as LabyrinthStageId;
         const stageChests = getLabyrinthChests(stageForPool);

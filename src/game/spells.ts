@@ -289,7 +289,7 @@ export const ELITE_AFFIX_DEFS: Record<EliteAffixId, EliteAffixDef> = {
   swift: {
     id: 'swift',
     prefix: 'Стремительный',
-    tag: '⚡ БЫСТРЫЙ (+скорость)',
+    tag: '⚡ БЫСТРЫЙ',
     color: '#38bdf8',
     ringColorHex: '#38bdf8',
     ringColorInt: 0x38bdf8,
@@ -298,7 +298,7 @@ export const ELITE_AFFIX_DEFS: Record<EliteAffixId, EliteAffixDef> = {
   vampiric: {
     id: 'vampiric',
     prefix: 'Вампир',
-    tag: '🩸 ВАМПИР (хил ударом)',
+    tag: '🩸 ВАМПИР',
     color: '#ef4444',
     ringColorHex: '#ef4444',
     ringColorInt: 0xef4444,
@@ -307,16 +307,16 @@ export const ELITE_AFFIX_DEFS: Record<EliteAffixId, EliteAffixDef> = {
   explosive: {
     id: 'explosive',
     prefix: 'Взрывной',
-    tag: '💥 ВЗРЫВНОЙ (бум в конце)',
+    tag: '💥 ВЗРЫВАЕТСЯ В КОНЦЕ',
     color: '#f97316',
     ringColorHex: '#f97316',
     ringColorInt: 0xf97316,
-    description: 'Взрывается через 1.5с после смерти (28 ур.)',
+    description: 'Взрывается через 1с после смерти (55 ур.)',
   },
   stone: {
     id: 'stone',
     prefix: 'Каменный',
-    tag: '🪨 КАМЕННЫЙ (броня + ОЗ)',
+    tag: '🪨 КАМЕННЫЙ',
     color: '#cbd5e1',
     ringColorHex: '#cbd5e1',
     ringColorInt: 0xcbd5e1,
@@ -331,7 +331,7 @@ const SHORT_ENEMY_NAMES: Record<string, string> = {
   frost_charger: 'Ледяной Страж',
   sky_dive_gargoyle: 'Горгулья',
   storm_harpy_shooter: 'Гарпия',
-  fire_demon: 'Демон',
+  fire_demon: 'Огн. Демон',
   water_monster: 'Водяной',
   stone_crusher: 'Крушитель',
   mud_monster: 'Грязевик',
@@ -345,9 +345,9 @@ export function getShortEnemyName(archetype: string): string {
 }
 
 export const ELITE_SPAWN_CHANCE = 1 / 9;
-export const ELITE_EXPLOSIVE_DELAY_SEC = 1.5;
-export const ELITE_EXPLOSIVE_RADIUS_M = 4.5;
-export const ELITE_EXPLOSIVE_DAMAGE = 28;
+export const ELITE_EXPLOSIVE_DELAY_SEC = 1.0;
+export const ELITE_EXPLOSIVE_RADIUS_M = 4.8;
+export const ELITE_EXPLOSIVE_DAMAGE = 55;
 export const ELITE_ARTIFACT_DROP_CHANCE = 0.35;
 
 export const DEFAULT_KEYBINDS_WIN: KeybindMap = {
