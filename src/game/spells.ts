@@ -4223,29 +4223,67 @@ export interface SpikeTrapZoneSpec {
 }
 
 /**
+ * Returns scaled Spike Trap (`Ловушка Шипы`) damage based on labyrinth stage and difficulty tier:
+ * - Normal (`difficulty === 1`): Stage 2 = 35, Stage 3 = 48, Stage 4 = 62, Stage 5 = 78 (fallback 35)
+ * - Diablo Nightmare (`difficulty === 2`): Stage 2 = 75, Stage 3 = 98, Stage 4 = 125, Stage 5 = 155 (fallback 75)
+ * - Kids (`difficulty === 0`): 45% of Normal damage (rounded)
+ */
+export function getSpikeTrapDamage(
+  stage: LabyrinthStageId,
+  difficulty: DifficultyTier = 1
+): number {
+  const normalByStage: Record<number, number> = {
+    2: 35,
+    3: 48,
+    4: 62,
+    5: 78,
+  };
+  const nightmareByStage: Record<number, number> = {
+    2: 75,
+    3: 98,
+    4: 125,
+    5: 155,
+  };
+  const normalDmg = normalByStage[stage] ?? 35;
+  if (difficulty === 2) {
+    return nightmareByStage[stage] ?? 75;
+  }
+  if (difficulty === 0) {
+    return Math.round(normalDmg * 0.45);
+  }
+  return normalDmg;
+}
+
+/**
  * Evaluates the sequential wave state of a single spike line (`lineIndex` out of `totalLines`)
  * at `elapsedTimeSec`:
  * - Line 0 pops up -> retracts -> Line 1 pops up -> retracts -> Line 2 pops up -> retracts...
- * - Followed by a brief pause window so a skilled player who times the wave can run right behind the retracting spikes!
+ * - Faster wave cadence (`0.58s` Normal/Kids, `0.48s` Nightmare) with a tighter cycle breather (`0.42 * stepSec`).
+ * - Fast thrust (`phase < 0.14`) and lethal for the full active window (`extension >= 0.45`).
  */
 export function evaluateSpikeLineWaveState(
   elapsedTimeSec: number,
   lineIndex: number,
-  totalLines: number
+  totalLines: number,
+  difficulty: DifficultyTier = 1
 ): {
-  active: boolean; // True when spikes deal 30 damage
-  isHazardActive: boolean; // True when spikes deal 30 damage
+  active: boolean; // True when spikes deal damage
+  isHazardActive: boolean; // True when spikes deal damage
   isWarning: boolean; // True right before spikes thrust upward
   extension: number; // 0 (retracted in floor) .. 1 (fully extended upward)
 } {
-  const stepSec = 0.85;
-  // Total cycle includes totalLines sequential steps + 0.65 step breather between waves
-  const cycleSec = (totalLines + 0.65) * stepSec;
+  const stepSec = difficulty === 2 ? 0.48 : 0.58;
+  // Total cycle includes totalLines sequential steps + 0.42 step breather between waves
+  const cycleSec = (totalLines + 0.42) * stepSec;
   const t = ((elapsedTimeSec % cycleSec) + cycleSec) % cycleSec;
   const lineStart = lineIndex * stepSec;
   const local = t - lineStart;
+  const warnWindow = Math.min(0.22, stepSec * 0.4);
 
-  if (local >= -0.25 && local < 0) {
+  if (
+    (local >= -warnWindow && local < 0) ||
+    (lineIndex === 0 && t >= cycleSec - warnWindow)
+  ) {
     return { active: false, isHazardActive: false, isWarning: true, extension: 0.08 };
   }
 
@@ -4254,10 +4292,10 @@ export function evaluateSpikeLineWaveState(
   }
 
   const phase = local / (stepSec * 0.92); // 0 .. 1
-  if (phase < 0.16) {
+  if (phase < 0.14) {
     // Fast thrust upward
-    const ext = phase / 0.16;
-    const isLethal = ext >= 0.82;
+    const ext = phase / 0.14;
+    const isLethal = ext >= 0.45;
     return { active: isLethal, isHazardActive: isLethal, isWarning: !isLethal, extension: ext };
   }
   if (phase < 0.74) {
@@ -4266,23 +4304,19 @@ export function evaluateSpikeLineWaveState(
   }
   // Retracting into floor
   const ext = Math.max(0, 1 - (phase - 0.74) / 0.26);
-  const isLethal = ext >= 0.82;
+  const isLethal = ext >= 0.45;
   return { active: isLethal, isHazardActive: isLethal, isWarning: false, extension: ext };
 }
 
 /** Visual base radius of each 3D spike cone (`new THREE.ConeGeometry(0.21, 1.38, 6)`). */
 export const SPIKE_VISUAL_BASE_RADIUS = 0.21;
-/**
- * Collision hitbox radius for each spike needle — strictly smaller than `SPIKE_VISUAL_BASE_RADIUS` (`0.16m < 0.21m`)
- * so standing visually between spikes or near the sloped outer edge of a spike cone never causes accidental damage.
- */
+/** Legacy constant kept for external references; strip collision uses full-perimeter AABB. */
 export const SPIKE_HITBOX_RADIUS = 0.16;
 
 /**
  * Pure helper that checks whether the player at (playerX, playerY, playerZ)
- * is physically touching an extended spike needle in row `lineIndex` of `zone`.
- * Uses `zone.lines[lineIndex].centerZ` directly so `direction === 'south'` and `'north'`
- * match the 3D spike meshes 1:1, with a hitbox slightly smaller than the visual spike model.
+ * is standing anywhere on the full perimeter of spike strip row `lineIndex` of `zone`.
+ * Uses a 100% solid AABB covering the entire width and depth of the strip so there are ZERO safe holes.
  */
 export function isPlayerTouchingSpikeLine(
   zone: SpikeTrapZoneSpec,
@@ -4291,40 +4325,17 @@ export function isPlayerTouchingSpikeLine(
   playerY: number,
   playerZ: number
 ): boolean {
-  if (playerY > 0.72) return false;
+  if (playerY > 1.1) return false;
   const line = zone.lines[lineIndex];
   const lineCenterZ =
     line !== undefined
       ? line.centerZ
       : zone.z + (lineIndex - (zone.lineCount - 1) / 2) * zone.lineDepth;
 
-  const spikeHitRadius = SPIKE_HITBOX_RADIUS;
-  // Tightly bound the row to the inner spike cores (smaller than visual grate & cone base)
-  const halfWidth = zone.width * 0.45 + spikeHitRadius;
-  const halfRowDepth = zone.lineDepth * 0.23 + spikeHitRadius;
-  if (Math.abs(playerX - zone.x) > halfWidth) return false;
-  if (Math.abs(playerZ - lineCenterZ) > halfRowDepth) return false;
-
-  // Check proximity to the inner core of each spike cone in this row
-  const cols = Math.max(6, Math.floor(zone.width / 1.65));
-  const subRows = 2;
-  const spikeHitRadiusSq = spikeHitRadius * spikeHitRadius;
-
-  for (let r = 0; r < subRows; r++) {
-    const rz = (r - 0.5) * (zone.lineDepth * 0.46);
-    const spikeZ = lineCenterZ + rz;
-    const dz = playerZ - spikeZ;
-    if (Math.abs(dz) > spikeHitRadius) continue;
-    for (let c = 0; c < cols; c++) {
-      const cx = -zone.width * 0.45 + (c / Math.max(1, cols - 1)) * (zone.width * 0.9);
-      const spikeX = zone.x + cx;
-      const dx = playerX - spikeX;
-      if (dx * dx + dz * dz <= spikeHitRadiusSq) {
-        return true;
-      }
-    }
-  }
-  return false;
+  return (
+    Math.abs(playerX - zone.x) <= zone.width * 0.5 &&
+    Math.abs(playerZ - lineCenterZ) <= zone.lineDepth * 0.5
+  );
 }
 
 function buildSpikeTrapZone(

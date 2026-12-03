@@ -97,6 +97,7 @@ import {
   getLabyrinthSpikeTrapZones,
   getLabyrinthStageLayout,
   getLabyrinthWaterLakes,
+  getSpikeTrapDamage,
   getScaledEnemyStatsForMode,
   getDarkKiterVolleyAngles,
   getEnemyTwoBallVolleyAngles,
@@ -563,6 +564,7 @@ interface TameableAnimalActor {
   engorgioDamageMult: number;
   attackCooldown: number;
   animPhase: number;
+  pounceTimer: number;
 }
 
 interface EnemyAnimParts {
@@ -615,6 +617,7 @@ interface EnemyActor {
   stateTimer: number;
   stunTimer: number;
   freezeTimer: number;
+  petSlowTimer?: number;
   levitateTimer?: number;
   burnTimer: number;
   burnTickAccum: number;
@@ -4630,6 +4633,7 @@ export class ArcaneWorldEngine {
       engorgioDamageMult: 1.0,
       attackCooldown: def.attackInterval,
       animPhase: idx * 1.7,
+      pounceTimer: 0,
     });
   }
 
@@ -5233,10 +5237,11 @@ export class ArcaneWorldEngine {
       lineGroups.push(spikesHolder);
     }
 
+    const scaledDmg = getSpikeTrapDamage(this.labyrinthStage, this.difficultyTier);
     const badge = this.createBillboardBadge(
       `🩸 ${spec.label}`,
       '#ef4444',
-      `Волна шипов (${spec.lineCount} ряда по очереди) · Урон ${spec.damage}`
+      `Волна шипов (${spec.lineCount} ряда по очереди) · Урон ${scaledDmg}`
     );
     badge.scale.set(3.8, 1.0, 1);
     badge.position.set(0, 3.6, 0);
@@ -11518,6 +11523,7 @@ export class ArcaneWorldEngine {
       arrowGroup.rotation.y = Math.atan2(opts.direction.x, opts.direction.z);
       mesh = arrowGroup;
     } else if (
+      !opts.isPetAttack &&
       this.graphicsQuality === 'high' &&
       (opts.spellId === 'incendio' ||
         opts.spellId === 'glacius' ||
@@ -11535,7 +11541,7 @@ export class ArcaneWorldEngine {
         opts.direction
       );
     } else {
-      const scaleMult = opts.projectileScale ?? 1;
+      const scaleMult = opts.projectileScale ?? (opts.isPetAttack ? 0.55 : 1);
       const radius = (0.2 + (opts.qualityPercent / 100) * 0.18) * scaleMult;
       const geo = new THREE.OctahedronGeometry(radius, 1);
       const mat = new THREE.MeshStandardMaterial({
@@ -15176,7 +15182,7 @@ export class ArcaneWorldEngine {
       }
     }
 
-    // 2e. Update Enshrouded-Style Sequential Wave Spike Trap Zones (Stage 2+, 30 damage per hit!)
+    // 2e. Update Enshrouded-Style Sequential Wave Spike Trap Zones (Stage 2+, scaled damage & 100% strip hitbox)
     for (const zone of this.spikeTrapZones) {
       zone.elapsedTime += dt;
       if (zone.hitCooldown > 0) {
@@ -15184,49 +15190,67 @@ export class ArcaneWorldEngine {
       }
       const lineCount = zone.spec.lineCount;
       for (let i = 0; i < lineCount; i++) {
-        const waveState = evaluateSpikeLineWaveState(zone.elapsedTime, i, lineCount);
+        const waveState = evaluateSpikeLineWaveState(
+          zone.elapsedTime,
+          i,
+          lineCount,
+          this.difficultyTier
+        );
         const spikeGroup = zone.lineGroups[i];
         const warningMat = zone.lineWarnStrips[i].material as THREE.MeshBasicMaterial;
 
-        // Spikes sit retracted underground (-1.22m) and thrust up to +0.0m when extended
-        spikeGroup.position.y = -1.22 + waveState.extension * 1.22;
+        // Spikes sit retracted underground (-1.15m) and thrust up to 0.0m when extended
+        spikeGroup.position.y = -1.15 + waveState.extension * 1.15;
         if (waveState.isHazardActive) {
           warningMat.color.setHex(0xef4444);
-          warningMat.opacity = 0.85;
+          warningMat.opacity = 0.88;
         } else if (waveState.isWarning) {
           warningMat.color.setHex(0xf59e0b);
-          warningMat.opacity = 0.65;
+          warningMat.opacity = 0.58 + Math.sin(zone.elapsedTime * 18) * 0.24;
         } else {
           warningMat.color.setHex(0x64748b);
-          warningMat.opacity = 0.22;
+          warningMat.opacity = 0.2;
         }
 
         if (
           this.mode === 'playing' &&
           waveState.isHazardActive &&
-          waveState.extension >= 0.82 &&
-          zone.hitCooldown <= 0
-        ) {
-          const inLine = isPlayerTouchingSpikeLine(
+          zone.hitCooldown <= 0 &&
+          isPlayerTouchingSpikeLine(
             zone.spec,
             i,
             this.playerPos.x,
             this.playerPos.y,
             this.playerPos.z
-          );
-
-          if (inLine) {
-            zone.hitCooldown = 0.85;
-            this.damagePlayer(zone.spec.damage);
+          )
+        ) {
+          if (
+            this.dashInvulnTimer <= 0 &&
+            !this.testInvulnerable &&
+            !this.isDowned &&
+            this.postReviveInvulnTimer <= 0
+          ) {
+            if (this.isSleepingOnBed) {
+              this.isSleepingOnBed = false;
+            }
+            const dmg = getSpikeTrapDamage(this.labyrinthStage, this.difficultyTier);
+            this.hp = Math.max(0, this.hp - dmg);
+            this.tookDamageThisStage = true;
+            zone.hitCooldown = 0.6;
+            audioEngine.playPlayerHurt(dmg);
+            this.cameraTrauma = Math.min(1, this.cameraTrauma + 0.45);
             this.spawnParticles(_v1.copy(this.playerPos).setY(0.8), 0xef4444, 24, 6.5);
             this.lastCastBanner = {
-              spellName: `🗡️ Ловушка Шипы! (-${zone.spec.damage} ОЗ — ловите тайминг волны!)`,
+              spellName: `🩸 Шипы! -${dmg} ОЗ`,
               qualityPercent: 100,
-              damage: zone.spec.damage,
+              damage: dmg,
               detail: '',
               color: '#ef4444',
               timestamp: performance.now(),
             };
+            if (this.hp <= 0) {
+              this.handlePlayerLethalDamage();
+            }
           }
         }
       }
@@ -15398,55 +15422,176 @@ export class ArcaneWorldEngine {
           .addScaledVector(_right, 2.25);
         frontFollowSpot.y = 0;
 
-        // Ground melee/companion pets (cat, fox, salamander) CANNOT attack flying enemies!
-        const canHitFlying = animal.species === 'owl';
-        const nearestEnemy = this.findNearestAliveEnemy(animal.position, 16, canHitFlying);
-        if (nearestEnemy) {
-          _v2.copy(nearestEnemy.position).sub(animal.position);
-          _v2.y = 0;
-          const dist = _v2.length();
-          if (dist > 2.8) {
-            _v2.normalize();
-            animal.position.addScaledVector(_v2, 5.2 * dt);
-            animal.mesh.rotation.y = Math.atan2(_v2.x, _v2.z) + Math.PI;
-          }
-          animal.attackCooldown -= dt;
-          if (animal.attackCooldown <= 0 && dist < 12) {
-            const def = PET_CATALOG[animal.species];
-            animal.attackCooldown = def.attackInterval;
-            const originPos = _v1.copy(animal.position).setY(animal.species === 'owl' ? 1.5 : 0.9);
-            const targetAimPos = new THREE.Vector3(
-              nearestEnemy.position.x,
-              nearestEnemy.isFlying ? nearestEnemy.position.y + 0.45 : 1.0,
-              nearestEnemy.position.z
-            );
-            _v2.copy(targetAimPos).sub(originPos).normalize();
-            this.spawnSpellProjectile({
-              spellId: animal.species === 'fox' ? 'glacius' : 'incendio',
-              casterId: 'local',
-              origin: originPos,
-              direction: _v2,
-              damage: animal.attackPower,
-              qualityPercent: animal.engorgioTimer > 0 ? 95 : 65,
-              colorHex: def.primaryColor,
-              isPetAttack: true,
-            });
-          }
-        } else {
-          animal.position.lerp(frontFollowSpot, 1 - Math.exp(-6.0 * dt));
-          animal.mesh.rotation.y = this.yaw;
+        if (animal.attackCooldown > 0) {
+          animal.attackCooldown = Math.max(0, animal.attackCooldown - dt);
         }
 
-        // Enforce strict minimum distance from player body (2.4m) so pet NEVER clips into the camera!
-        const distFromPlayer = animal.position.distanceTo(this.playerPos);
-        if (distFromPlayer < 2.4) {
-          animal.position.copy(frontFollowSpot);
+        // Ground melee/companion pets (cat, fox, salamander) CANNOT attack flying enemies!
+        const canHitFlying = animal.species === 'owl';
+        const nearestEnemy = this.findNearestAliveEnemy(this.playerPos, 16, canHitFlying);
+        const isMeleePet = animal.species === 'cat' || animal.species === 'fox';
+
+        if (nearestEnemy) {
+          // Face the enemy directly (-Z model forward)
+          animal.mesh.rotation.y = Math.atan2(
+            animal.position.x - nearestEnemy.position.x,
+            animal.position.z - nearestEnemy.position.z
+          );
+
+          _v2.set(
+            nearestEnemy.position.x - animal.position.x,
+            0,
+            nearestEnemy.position.z - animal.position.z
+          );
+          let dist = _v2.length();
+
+          if (isMeleePet) {
+            if (dist > 2.2 && dist > 0.001) {
+              _v2.divideScalar(dist);
+              const step = Math.min(dist - 2.1, 6.4 * dt);
+              if (step > 0) {
+                animal.position.addScaledVector(_v2, step);
+                if (this.mapMode === 'labyrinth') {
+                  this.resolveLabyrinthCollisions(animal.position);
+                }
+                dist = Math.hypot(
+                  nearestEnemy.position.x - animal.position.x,
+                  nearestEnemy.position.z - animal.position.z
+                );
+                animal.mesh.rotation.y = Math.atan2(
+                  animal.position.x - nearestEnemy.position.x,
+                  animal.position.z - nearestEnemy.position.z
+                );
+              }
+            }
+
+            if (dist <= 2.4 && animal.attackCooldown <= 0) {
+              const def = PET_CATALOG[animal.species];
+              animal.attackCooldown = def.attackInterval;
+              animal.pounceTimer = 0.28;
+
+              if (dist > 0.001) {
+                _v4
+                  .set(
+                    (nearestEnemy.position.x - animal.position.x) / dist,
+                    0,
+                    (nearestEnemy.position.z - animal.position.z) / dist
+                  )
+                  .multiplyScalar(3.2);
+              } else {
+                _v4.set(0, 0, 0);
+              }
+
+              const primaryColorHex = _color.set(def.primaryColor).getHex();
+              this.damageEnemy(
+                nearestEnemy,
+                animal.attackPower,
+                _v4,
+                primaryColorHex,
+                false,
+                'pet_melee',
+                true
+              );
+
+              _v1.set(
+                (animal.position.x + nearestEnemy.position.x) * 0.5,
+                0.85,
+                (animal.position.z + nearestEnemy.position.z) * 0.5
+              );
+              const burstColor = animal.species === 'cat' ? 0xf59e0b : 0x38bdf8;
+              this.spawnParticles(_v1, burstColor, 9, 4.4);
+
+              if (animal.species === 'fox') {
+                nearestEnemy.petSlowTimer = Math.max(nearestEnemy.petSlowTimer ?? 0, 2.2);
+              }
+            }
+          } else {
+            // Ranged pets (`owl`, `salamander`) shoot compact glowing sparks from pet toward enemy
+            if (dist > 5.5 && dist > 0.001) {
+              _v2.divideScalar(dist);
+              const step = Math.min(dist - 5.2, 5.4 * dt);
+              if (step > 0) {
+                animal.position.addScaledVector(_v2, step);
+              }
+            }
+            const losClear =
+              this.mapMode !== 'labyrinth' ||
+              !segmentHitsWall(
+                animal.position.x,
+                animal.position.z,
+                nearestEnemy.position.x,
+                nearestEnemy.position.z,
+                this.labyrinthWalls,
+                0.15
+              );
+            if (animal.attackCooldown <= 0 && dist < 14 && losClear) {
+              const def = PET_CATALOG[animal.species];
+              animal.attackCooldown = def.attackInterval;
+              _v1.set(animal.position.x, animal.position.y + 0.7, animal.position.z);
+              _v2
+                .set(
+                  nearestEnemy.position.x - animal.position.x,
+                  nearestEnemy.position.y + 1.0 - (animal.position.y + 0.7),
+                  nearestEnemy.position.z - animal.position.z
+                )
+                .normalize();
+              this.spawnSpellProjectile({
+                spellId: animal.species === 'owl' ? 'expelliarmus' : 'incendio',
+                casterId: 'local',
+                origin: _v1,
+                direction: _v2,
+                damage: animal.attackPower,
+                qualityPercent: animal.engorgioTimer > 0 ? 95 : 65,
+                projectileScale: 0.55,
+                colorHex: def.primaryColor,
+                isPetAttack: true,
+              });
+            }
+          }
+
+          // Prevent pet from clipping into camera while fighting nearby enemies
+          const distFromPlayer = animal.position.distanceTo(this.playerPos);
+          if (distFromPlayer < 1.5 && distFromPlayer > 0.001) {
+            _v1.copy(animal.position).sub(this.playerPos);
+            _v1.y = 0;
+            if (_v1.lengthSq() > 0.0001) {
+              _v1.normalize().multiplyScalar(1.5);
+              animal.position.x = this.playerPos.x + _v1.x;
+              animal.position.z = this.playerPos.z + _v1.z;
+            }
+          }
+        } else {
+          const followDist = Math.hypot(
+            frontFollowSpot.x - animal.position.x,
+            frontFollowSpot.z - animal.position.z
+          );
+          if (followDist > 0.15) {
+            animal.mesh.rotation.y = Math.atan2(
+              animal.position.x - frontFollowSpot.x,
+              animal.position.z - frontFollowSpot.z
+            );
+          } else {
+            animal.mesh.rotation.y = this.yaw;
+          }
+          animal.position.lerp(frontFollowSpot, 1 - Math.exp(-6.0 * dt));
+
+          // Enforce strict minimum distance from player body (2.4m) so pet NEVER clips into the camera!
+          const distFromPlayer = animal.position.distanceTo(this.playerPos);
+          if (distFromPlayer < 2.4) {
+            animal.position.copy(frontFollowSpot);
+          }
         }
 
         if (this.mapMode === 'labyrinth') {
           this.resolveLabyrinthCollisions(animal.position);
         }
         animal.mesh.position.copy(animal.position);
+
+        if (animal.pounceTimer > 0) {
+          animal.pounceTimer = Math.max(0, animal.pounceTimer - dt);
+          const pouncePhase = 1 - animal.pounceTimer / 0.28;
+          animal.mesh.position.y = Math.sin(pouncePhase * Math.PI) * 0.55;
+        }
       } else {
         // Peaceful idle bob at sanctuary spot
         animal.mesh.position.y = Math.abs(Math.sin(animal.animPhase * 0.5)) * 0.06;
@@ -15747,10 +15892,18 @@ export class ArcaneWorldEngine {
         continue;
       }
 
-      // Glacius slows enemies by 30% (GLACIUS_SLOW_FACTOR = 0.7) for 3 seconds; Levitation slows movement by 40% (0.6x)!
-      const freezeFactor = enemy.freezeTimer > 0 ? GLACIUS_SLOW_FACTOR : 1.0;
+      // Glacius slows enemies by 30% (GLACIUS_SLOW_FACTOR = 0.7) for 3 seconds; Fox pet slows by 20% (0.8x); Levitation slows movement by 40% (0.6x)!
+      const freezeFactor =
+        enemy.freezeTimer > 0
+          ? GLACIUS_SLOW_FACTOR
+          : (enemy.petSlowTimer ?? 0) > 0
+          ? 0.8
+          : 1.0;
       const moveSlowFactor = freezeFactor * ((enemy.levitateTimer ?? 0) > 0 ? 0.6 : 1.0);
       if (enemy.freezeTimer > 0) enemy.freezeTimer -= dt;
+      if (enemy.petSlowTimer && enemy.petSlowTimer > 0) {
+        enemy.petSlowTimer = Math.max(0, enemy.petSlowTimer - dt);
+      }
 
       if (enemy.archetype !== 'boss_totem' && enemy.velocity.lengthSq() > 0.01) {
         enemy.position.x += enemy.velocity.x * dt;
