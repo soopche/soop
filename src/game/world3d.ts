@@ -1,6 +1,11 @@
 import * as THREE from 'three';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import {
+  computeCoopEnemySyncDiff,
+  resolveCoopResumeSpawnPosition,
+  type CoopWorldSnapshot,
+} from './coopSync';
+import {
   ActiveFoodBuffState,
   AimSurfaceTarget,
   ARCANE_SWORD_COOLDOWN_SEC,
@@ -197,6 +202,12 @@ import {
   WILD_BOAR_WINDUP_SEC,
   WORM_RANGED_SURFACE_DURATION_SEC,
   WORM_SPLIT_HP_RATIO,
+  ARENA_INTERMISSION_SEC,
+  ARENA_TOTAL_PROGRESSION_WAVES,
+  createArenaBossChestSpec,
+  getArenaSpikeTrapZone,
+  getArenaWaveSpec,
+  resolveArenaEffectiveDifficulty,
 } from './spells';
 import { audioEngine } from './audio';
 
@@ -338,6 +349,16 @@ export interface HudSnapshot {
     prepState: Stage0PrepState;
     activeBanner: string;
   } | null;
+  arenaState?: {
+    phase: 'waiting_start' | 'combat' | 'intermission';
+    currentWave: number;
+    nextWave: number;
+    intermissionSec: number;
+    effectiveStage: number;
+    effectiveDifficulty: DifficultyTier;
+    nextWaveIsBoss: boolean;
+    nextWaveTitle: string;
+  } | null;
   lastCastBanner: {
     spellName: string;
     qualityPercent: number;
@@ -427,12 +448,17 @@ export interface WorldCallbacks {
     stage: number;
     enemies: Array<{
       id: string;
+      archetype?: string;
+      eliteAffix?: EliteAffixId | null;
+      baseMaxHp?: number;
       hp: number;
       maxHp: number;
       x: number;
       y: number;
       z: number;
       state: string;
+      killed?: boolean;
+      hasSplitWorm?: boolean;
     }>;
   }) => void;
   onMultiplayerStageAdvance?: (payload: {
@@ -441,6 +467,7 @@ export interface WorldCallbacks {
     reset: boolean;
   }) => void;
   onMultiplayerWorldEvent?: (payload: SharedWorldEventPayload) => void;
+  onCoopProgressMutated?: () => void;
   getReagentInventory?: () => Record<ReagentId, number>;
   onConsumeReagent?: (reagentId: ReagentId, amount: number) => boolean;
   onMultiplayerLootDrop?: (payload: {
@@ -466,7 +493,9 @@ export interface SharedWorldEventPayload {
     | 'wall_place'
     | 'wall_dismantle'
     | 'rune_button'
-    | 'chest_open';
+    | 'chest_open'
+    | 'critter_kill'
+    | 'critter_respawn';
   stage: number;
   targetId: string;
   x?: number;
@@ -869,6 +898,7 @@ export interface TreasureChestActor {
   } | null;
   openAnimProgress: number;
   animPhase: number;
+  removeOnLoot?: boolean;
 }
 
 export interface RuneButtonActor {
@@ -948,6 +978,9 @@ export class ArcaneWorldEngine {
   public mapMode: GameMapMode = 'labyrinth';
   public labyrinthMultiplayerMode: LabyrinthMultiplayerMode = 'shared';
   public labyrinthStage: LabyrinthStageId = 1;
+  public isMultiplayerHost = true;
+  public isCoopLiveOverlayOpen = false;
+  private killedEnemyIds = new Set<string>();
   private stage0StepIndex = 0;
   private stage0Completed = false;
   private stage0VoiceCastDone = false;
@@ -989,6 +1022,21 @@ export class ArcaneWorldEngine {
   public wave = 1;
   public enemiesDefeated = 0;
   private waveSpawnTimer = 0;
+  private arenaPhase: 'waiting_start' | 'combat' | 'intermission' = 'waiting_start';
+  private arenaNextWave = 1;
+  private arenaIntermissionTimer = 0;
+  private arenaEffectiveStage: 1 | 2 | 3 | 4 | 5 = 1;
+  private arenaEffectiveDifficulty: DifficultyTier = 1;
+  private arenaEndlessCycle = 0;
+  private arenaBossChestDroppedForWave = 0;
+
+  private getEffectiveStage(): LabyrinthStageId {
+    return this.mapMode === 'arena' ? this.arenaEffectiveStage : this.labyrinthStage;
+  }
+
+  private getEffectiveDifficulty(): DifficultyTier {
+    return this.mapMode === 'arena' ? this.arenaEffectiveDifficulty : this.difficultyTier;
+  }
 
   // HP Bar Heal Feedback (3s highlight on Heal / Health Potion / Ally Heal — never passive regen)
   private lastHealFeedback: {
@@ -1868,6 +1916,7 @@ export class ArcaneWorldEngine {
     this.animals = [];
     this.activeTamedPet = null;
     this.enemies = [];
+    this.killedEnemyIds.clear();
     for (let i = this.projectiles.length - 1; i >= 0; i--) {
       this.removeAndDisposeProjectile(i);
     }
@@ -1958,6 +2007,14 @@ export class ArcaneWorldEngine {
     this.pitch = 0;
 
     if (targetMode === 'arena') {
+      this.wave = 0;
+      this.arenaNextWave = 1;
+      this.arenaPhase = 'waiting_start';
+      this.arenaIntermissionTimer = 0;
+      this.arenaEffectiveStage = 1;
+      this.arenaEffectiveDifficulty = this.difficultyTier;
+      this.arenaEndlessCycle = 0;
+      this.arenaBossChestDroppedForWave = 0;
       this.playerPos.set(0, 0, 18);
       this.buildArenaEnvironment();
       this.spawnArenaEntities();
@@ -4658,24 +4715,21 @@ export class ArcaneWorldEngine {
     ];
     propSpecs.forEach((spec, idx) => this.spawnPhysicsProp(spec.pos, spec.kind, spec.name, idx));
 
-    // Spawn the 4 tameable animals around the safe southern rim
-    this.spawnTameableAnimal('cat', new THREE.Vector3(-3.2, 0, 14.2), 0);
-    this.spawnTameableAnimal('fox', new THREE.Vector3(3.2, 0, 14.2), 1);
-    this.spawnTameableAnimal('owl', new THREE.Vector3(-7.0, 0, 14.8), 2);
-    this.spawnTameableAnimal('salamander', new THREE.Vector3(7.0, 0, 14.8), 3);
+    // Spawn the 4 tameable animals along the far southern perimeter (out of the combat area, safely inside the 35.5m boundary)
+    this.spawnTameableAnimal('cat', new THREE.Vector3(-12, 0, 29.5), 0);
+    this.spawnTameableAnimal('fox', new THREE.Vector3(-4, 0, 31.5), 1);
+    this.spawnTameableAnimal('owl', new THREE.Vector3(4, 0, 31.5), 2);
+    this.spawnTameableAnimal('salamander', new THREE.Vector3(12, 0, 29.5), 3);
 
-    // Spawn 10 explosive floor traps in Arena mode (+4 traps, +20% larger size)
+    // Spawn 7 well-spaced explosive floor traps in Arena mode (re-armed at the start of every wave)
     const arenaTrapCoords = [
-      { x: -18, z: -6 },
-      { x: 18, z: -6 },
-      { x: -14, z: -18 },
-      { x: 14, z: -18 },
-      { x: 0, z: -22 },
-      { x: -22, z: 6 },
-      { x: 22, z: 6 },
-      { x: -10, z: -12 },
-      { x: 10, z: -12 },
-      { x: 0, z: -15 },
+      { x: -20, z: -16 },
+      { x: -4, z: -22 },
+      { x: -8, z: -10 },
+      { x: 24, z: -12 },
+      { x: 24, z: 4 },
+      { x: -24, z: 12 },
+      { x: 2, z: -4 },
     ];
     arenaTrapCoords.forEach((pt, idx) => {
       this.spawnFloorTrap(
@@ -4690,7 +4744,18 @@ export class ArcaneWorldEngine {
       );
     });
 
-    this.spawnEnemyWave(1);
+    // Spawn 4-line sequential wave spike trap zone on Arena
+    this.spawnSpikeTrapZone(getArenaSpikeTrapZone(), 0);
+  }
+
+  private rearmArenaFloorTraps() {
+    for (let i = 0; i < this.floorTraps.length; i++) {
+      const trap = this.floorTraps[i];
+      trap.triggered = false;
+      trap.explosionTimer = 0;
+      trap.armedGroup.visible = true;
+      trap.shockwaveMesh.visible = false;
+    }
   }
 
   private spawnLabyrinthEntities(
@@ -5237,7 +5302,7 @@ export class ArcaneWorldEngine {
       lineGroups.push(spikesHolder);
     }
 
-    const scaledDmg = getSpikeTrapDamage(this.labyrinthStage, this.difficultyTier);
+    const scaledDmg = getSpikeTrapDamage(this.getEffectiveStage(), this.getEffectiveDifficulty());
     const badge = this.createBillboardBadge(
       `🩸 ${spec.label}`,
       '#ef4444',
@@ -5441,6 +5506,44 @@ export class ArcaneWorldEngine {
       this.callbacks.onChestLooted?.(chest.spec, finalContents);
       this.callbacks.onChestOpened?.(chest.spec);
     }
+    if (chest.removeOnLoot) {
+      this.worldContentGroup.remove(chest.mesh);
+      this.disposeHierarchy(chest.mesh);
+      const chestIdx = this.chests.indexOf(chest);
+      if (chestIdx !== -1) {
+        this.chests.splice(chestIdx, 1);
+      }
+    }
+    this.pushHudSnapshot();
+  }
+
+  private spawnArenaBossChest(x: number, z: number) {
+    const clampedLen = Math.hypot(x, z);
+    const maxR = 26;
+    const cx = clampedLen > maxR ? (x / clampedLen) * maxR : x;
+    const cz = clampedLen > maxR ? (z / clampedLen) * maxR : z;
+    const spec = createArenaBossChestSpec(
+      Math.max(1, this.wave),
+      this.arenaEffectiveStage,
+      this.arenaEffectiveDifficulty,
+      cx,
+      cz
+    );
+    this.spawnTreasureChest(spec, this.chests.length);
+    const spawnedChest = this.chests[this.chests.length - 1];
+    if (spawnedChest && spawnedChest.id === spec.id) {
+      spawnedChest.removeOnLoot = true;
+    }
+    this.arenaBossChestDroppedForWave = this.wave;
+    this.spawnParticles(_v1.set(cx, 1.1, cz), 0xfacc15, 36, 8.0);
+    this.lastCastBanner = {
+      spellName: `🎁 Появился ${spec.label}! Нажмите [E], чтобы открыть и забрать награду!`,
+      qualityPercent: 100,
+      damage: 0,
+      detail: '',
+      color: '#facc15',
+      timestamp: performance.now(),
+    };
     this.pushHudSnapshot();
   }
 
@@ -5752,6 +5855,9 @@ export class ArcaneWorldEngine {
       this.callbacks.onMultiplayerWorldEvent
     ) {
       this.callbacks.onMultiplayerWorldEvent(payload);
+    }
+    if (payload.kind !== 'prop_sync') {
+      this.callbacks.onCoopProgressMutated?.();
     }
   }
 
@@ -6481,7 +6587,7 @@ export class ArcaneWorldEngine {
   /**
    * Ignites an unlit Campfire when hit by the Fire spell (`Огонь` / `incendio`)!
    */
-  public igniteCampfire(campfire: CampfireActor, fromRemote = false) {
+  public igniteCampfire(campfire: CampfireActor, fromRemote = false, silent = false) {
     if (campfire.isLit) return;
     campfire.isLit = true;
     campfire.flameGroup.visible = true;
@@ -6489,9 +6595,11 @@ export class ArcaneWorldEngine {
     campfire.fireLight.intensity = 10.5;
 
     const firePos = _v1.copy(campfire.position).setY(0.6);
-    this.spawnParticles(firePos, 0xf97316, 32, 6.5);
-    this.spawnParticles(firePos, 0xfde047, 18, 4.5);
-    audioEngine.playVictoryFanfare();
+    if (!silent) {
+      this.spawnParticles(firePos, 0xf97316, 32, 6.5);
+      this.spawnParticles(firePos, 0xfde047, 18, 4.5);
+      audioEngine.playVictoryFanfare();
+    }
     const distToPlayer = Math.hypot(
       campfire.position.x - this.playerPos.x,
       campfire.position.z - this.playerPos.z
@@ -6504,6 +6612,8 @@ export class ArcaneWorldEngine {
         kind: 'campfire_light',
         stage: this.labyrinthStage,
         targetId: campfire.id,
+        x: Number(campfire.position.x.toFixed(2)),
+        z: Number(campfire.position.z.toFixed(2)),
       });
       this.callbacks.onQuestEvent('light_campfire', 1);
       this.callbacks.onLootCollected(
@@ -6525,7 +6635,8 @@ export class ArcaneWorldEngine {
   public placeWoodenWall(
     customPos?: THREE.Vector3,
     customRotY?: number,
-    customId?: string
+    customId?: string,
+    instantBuilt = false
   ): BuiltWallActor | null {
     if (this.builtWalls.length >= MAX_BUILT_WALLS) {
       return null;
@@ -6632,7 +6743,7 @@ export class ArcaneWorldEngine {
       }
     }
 
-    bodyGroup.scale.set(1, 0.15, 1);
+    bodyGroup.scale.set(1, instantBuilt ? 1 : 0.15, 1);
     group.add(bodyGroup);
     this.worldContentGroup.add(group);
 
@@ -6652,13 +6763,15 @@ export class ArcaneWorldEngine {
       z: pos.z,
       rotY,
       wallBox,
-      buildRemainingSec: WALL_BUILD_DURATION_SEC,
+      buildRemainingSec: instantBuilt ? 0 : WALL_BUILD_DURATION_SEC,
       totalBuildSec: WALL_BUILD_DURATION_SEC,
-      isBuilt: false,
+      isBuilt: instantBuilt,
     };
 
     this.builtWalls.push(wallActor);
-    this.spawnParticles(_v1.copy(pos).setY(0.5), 0xd97706, 18, 4.2);
+    if (!instantBuilt) {
+      this.spawnParticles(_v1.copy(pos).setY(0.5), 0xd97706, 18, 4.2);
+    }
     if (!customId) {
       audioEngine.playWallSound('build');
       this.callbacks.onQuestEvent('build_wall', 1);
@@ -10108,7 +10221,8 @@ export class ArcaneWorldEngine {
     idx: number,
     waveNum: number,
     customId?: string,
-    forceEliteAffix?: EliteAffixId
+    forceEliteAffix?: EliteAffixId | null,
+    customEliteChance?: number
   ): EnemyActor {
     const nameMap: Record<EnemyActor['archetype'], string> = {
       rat_swarmer: 'Крыса Теней',
@@ -10175,15 +10289,18 @@ export class ArcaneWorldEngine {
         ? 3.35
         : 0;
 
+    const effStage = this.getEffectiveStage();
+    const effDiff = this.getEffectiveDifficulty();
+
     // Diablo-style Difficulty scaling:
     // On Difficulty 2 (Nightmare), even Stage 1 mobs have strictly more HP than Stage 5 Normal mobs,
     // and scale progressively across Stages 2..5!
     const baseMaxHp = evaluateEnemyBaseMaxHp(
       arch,
       waveNum,
-      this.labyrinthStage,
-      this.difficultyTier,
-      this.mapMode === 'labyrinth'
+      effStage,
+      effDiff,
+      this.mapMode === 'labyrinth' || this.mapMode === 'arena'
     );
 
     // In 'shared' Co-op Labyrinth mode, enemies have +30% more HP and deal +20% more damage!
@@ -10194,19 +10311,22 @@ export class ArcaneWorldEngine {
       this.mapMode === 'labyrinth'
     );
 
-    // Roll ~1/9 regular non-boss, non-totem, non-Stage-0 mobs as Elite with a random affix (disabled on Kids mode)
+    // Roll regular non-boss, non-totem, non-Stage-0 mobs as Elite with a random affix (disabled on Kids mode)
     // Fire Demons already explode on death, so never roll 'explosive' on them
     const canBeElite =
-      this.difficultyTier !== 0 &&
+      effDiff !== 0 &&
       !arch.startsWith('boss_') &&
       !(this.mapMode === 'labyrinth' && this.labyrinthStage === 0);
     const eligibleAffixes: readonly EliteAffixId[] =
       arch === 'fire_demon' ? ['swift', 'vampiric', 'stone'] : ELITE_AFFIX_IDS;
+    const eliteRollChance =
+      customEliteChance !== undefined ? customEliteChance : ELITE_SPAWN_CHANCE;
     const eliteAffix: EliteAffixId | null =
-      forceEliteAffix ??
-      (canBeElite && Math.random() < ELITE_SPAWN_CHANCE
+      forceEliteAffix !== undefined
+        ? forceEliteAffix
+        : canBeElite && Math.random() < eliteRollChance
         ? eligibleAffixes[Math.floor(Math.random() * eligibleAffixes.length)]
-        : null);
+        : null;
     const isElite = eliteAffix !== null;
 
     const eliteHpMult = isElite ? (eliteAffix === 'stone' ? 2.6 : 1.85) : 1.0;
@@ -10369,8 +10489,7 @@ export class ArcaneWorldEngine {
       speed:
         baseSpeed *
         speedScale *
-        getDiabloDifficultyMultipliers(this.difficultyTier, this.labyrinthStage)
-          .moveSpeedMultiplier *
+        getDiabloDifficultyMultipliers(effDiff, effStage).moveSpeedMultiplier *
         (eliteAffix === 'swift' ? 1.32 : 1.0),
       homePosition: spawnPos.clone(),
       position: spawnPos.clone(),
@@ -10420,25 +10539,144 @@ export class ArcaneWorldEngine {
     return actor;
   }
 
+  private clampEnemyPositionToPlayableBounds(pos: THREE.Vector3) {
+    if (this.mapMode === 'arena') {
+      const distSq = pos.x * pos.x + pos.z * pos.z;
+      const maxR = 32.0;
+      if (distSq > maxR * maxR) {
+        const scale = maxR / Math.sqrt(distSq);
+        pos.x *= scale;
+        pos.z *= scale;
+      }
+    } else if (this.mapMode === 'labyrinth') {
+      const maxX = Math.max(4, this.labyrinthHalfWidth - 2.6);
+      const maxZ = Math.max(4, this.labyrinthHalfLength - 2.6);
+      if (pos.x < -maxX) pos.x = -maxX;
+      else if (pos.x > maxX) pos.x = maxX;
+      if (pos.z < -maxZ) pos.z = -maxZ;
+      else if (pos.z > maxZ) pos.z = maxZ;
+      this.resolveLabyrinthCollisions(pos, 1.0);
+    }
+  }
+
+  public startNextArenaWave(): boolean {
+    if (this.mapMode !== 'arena') return false;
+    if (this.arenaPhase === 'combat') return false;
+    const nextW = Math.max(1, this.arenaNextWave);
+    this.spawnEnemyWave(nextW);
+    return true;
+  }
+
   public spawnEnemyWave(waveNum: number) {
-    this.wave = waveNum;
-    // Include common flying melee Gargoyle and rarer flying ranged Harpy Shooter in Arena waves!
-    const archetypes: EnemyActor['archetype'][] = [
-      'rat_swarmer',
-      'sky_dive_gargoyle',
-      'dark_kiter',
-      'frost_charger',
-      'storm_harpy_shooter',
-    ];
-    const count = Math.min(6, 3 + Math.floor((waveNum - 1) * 0.8));
+    const spec = getArenaWaveSpec(waveNum);
+    this.wave = spec.wave;
+    this.arenaEffectiveStage = spec.effectiveStage;
+    this.arenaEffectiveDifficulty = resolveArenaEffectiveDifficulty(
+      this.difficultyTier,
+      spec.baseDifficulty
+    );
+    this.arenaEndlessCycle = spec.endlessCycle;
+    this.arenaPhase = 'combat';
+    this.arenaIntermissionTimer = 0;
+    this.arenaNextWave = spec.wave + 1;
+    this.arenaBossChestDroppedForWave = 0;
+    if (this.mapMode === 'arena') {
+      this.rearmArenaFloorTraps();
+    }
+
+    const count = spec.enemies.length;
+    const nonBossIndices: number[] = [];
+    for (let i = 0; i < count; i++) {
+      const arch = spec.enemies[i] as EnemyActor['archetype'];
+      if (!arch.startsWith('boss_')) {
+        nonBossIndices.push(i);
+      }
+    }
+
+    const forcedEliteMap = new Map<number, EliteAffixId>();
+    if (this.arenaEffectiveDifficulty !== 0 && spec.guaranteedElites > 0 && nonBossIndices.length > 0) {
+      const pool = [...nonBossIndices];
+      const toForce = Math.min(spec.guaranteedElites, pool.length);
+      for (let g = 0; g < toForce; g++) {
+        const pickIdx = Math.floor(Math.random() * pool.length);
+        const enemyIdx = pool.splice(pickIdx, 1)[0];
+        const arch = spec.enemies[enemyIdx] as EnemyActor['archetype'];
+        const eligible: readonly EliteAffixId[] =
+          arch === 'fire_demon' ? ['swift', 'vampiric', 'stone'] : ELITE_AFFIX_IDS;
+        forcedEliteMap.set(enemyIdx, eligible[Math.floor(Math.random() * eligible.length)]);
+      }
+    }
+
+    let totemIdx = 0;
+    let regularIdx = 0;
+    const regularCount = Math.max(1, nonBossIndices.length);
+    const endlessHpMult = this.arenaEndlessCycle > 0 ? 1 + this.arenaEndlessCycle * 0.15 : 1;
 
     for (let i = 0; i < count; i++) {
-      const arch = archetypes[i % archetypes.length];
-      const angle = (i / count) * Math.PI * 1.4 - Math.PI * 0.7;
-      const radius = 14 + (i % 2) * 4;
-      const pos = new THREE.Vector3(Math.sin(angle) * radius, 0, -Math.cos(angle) * radius - 4);
-      this.spawnSingleEnemy(arch, pos, i, waveNum);
+      const arch = spec.enemies[i] as EnemyActor['archetype'];
+      let x = 0;
+      let z = -18;
+      if (arch === 'boss_totem') {
+        x = totemIdx % 2 === 0 ? -10 : 10;
+        z = -14 - Math.floor(totemIdx / 2) * 4;
+        totemIdx++;
+      } else if (arch.startsWith('boss_')) {
+        x = 0;
+        z = -18;
+      } else {
+        const angle =
+          regularCount === 1
+            ? 0
+            : (regularIdx / (regularCount - 1)) * Math.PI * 1.4 - Math.PI * 0.7;
+        const radius = 18 + (regularIdx % 3) * 4;
+        x = Math.sin(angle) * radius;
+        z = -Math.cos(angle) * radius - 2;
+        regularIdx++;
+      }
+
+      const dist = Math.hypot(x, z);
+      if (dist > 31) {
+        x = (x / dist) * 31;
+        z = (z / dist) * 31;
+      }
+
+      const pos = new THREE.Vector3(x, 0, z);
+      const actor = this.spawnSingleEnemy(
+        arch,
+        pos,
+        i,
+        spec.effectiveStage * 2,
+        undefined,
+        forcedEliteMap.get(i),
+        spec.eliteChance
+      );
+
+      if (endlessHpMult > 1) {
+        actor.baseMaxHp = Math.round(actor.baseMaxHp * endlessHpMult);
+        actor.maxHp = Math.round(actor.maxHp * endlessHpMult);
+        actor.hp = actor.maxHp;
+        this.drawEnemyHpBarCanvas(
+          actor.hpBarCanvas,
+          actor.hpBarTexture,
+          formatEnemyDisplayName(actor.name, actor.shieldGuardActive),
+          actor.hp,
+          actor.maxHp,
+          actor.eliteAffix
+        );
+      }
     }
+
+    this.lastCastBanner = {
+      spellName: `⚔️ Волна ${spec.wave}: ${spec.title}${
+        this.arenaEffectiveDifficulty === 2 ? ' 🔥 КОШМАР' : ''
+      }`,
+      qualityPercent: 100,
+      damage: 0,
+      detail: '',
+      color: spec.isBossWave ? '#ef4444' : '#38bdf8',
+      timestamp: performance.now(),
+    };
+    this.pushHudSnapshot();
   }
 
   public setMode(newMode: 'title' | 'playing' | 'paused' | 'gameover') {
@@ -10448,13 +10686,32 @@ export class ArcaneWorldEngine {
     if (newMode === 'playing') {
       this.camera.rotation.set(0, 0, 0, 'YXZ');
     } else {
+      this.isCoopLiveOverlayOpen = false;
       this.touchMoveX = 0;
       this.touchMoveZ = 0;
       audioEngine.setCampfireLoop(false);
     }
   }
 
-  public resetRun(targetMapMode?: GameMapMode, initialStage: LabyrinthStageId = 1) {
+  public setCoopLiveOverlayOpen(open: boolean) {
+    this.isCoopLiveOverlayOpen = open;
+    if (open) {
+      this.keysHeld.clear();
+      this.keysJustPressed.clear();
+      this.touchMoveX = 0;
+      this.touchMoveZ = 0;
+    }
+  }
+
+  public setMultiplayerHost(isHost: boolean) {
+    this.isMultiplayerHost = isHost;
+  }
+
+  public resetRun(
+    targetMapMode?: GameMapMode,
+    initialStage: LabyrinthStageId = 1,
+    emitMultiplayerReset = true
+  ) {
     this.score = 0;
     this.wave = 1;
     this.enemiesDefeated = 0;
@@ -10462,6 +10719,7 @@ export class ArcaneWorldEngine {
     this.loadMapMode(targetMapMode ?? this.mapMode, initialStage, false);
     this.setMode('playing');
     if (
+      emitMultiplayerReset &&
       (targetMapMode ?? this.mapMode) === 'labyrinth' &&
       this.labyrinthMultiplayerMode === 'shared'
     ) {
@@ -10502,13 +10760,15 @@ export class ArcaneWorldEngine {
   }
 
   private getScaledEnemyDamage(baseDamage: number): number {
+    const effStage = this.getEffectiveStage();
+    const effDiff = this.getEffectiveDifficulty();
     const stageDmgMult =
-      this.mapMode === 'labyrinth' && (this.labyrinthStage >= 4 || this.difficultyTier >= 2)
+      (this.mapMode === 'labyrinth' || this.mapMode === 'arena') && (effStage >= 4 || effDiff >= 2)
         ? 1.35
         : 1.0;
     const diffDmgMult = getDiabloDifficultyMultipliers(
-      this.difficultyTier,
-      this.labyrinthStage
+      effDiff,
+      effStage
     ).damageMultiplier;
     return getScaledEnemyStatsForMode(
       100,
@@ -10534,7 +10794,7 @@ export class ArcaneWorldEngine {
   }
 
   public rotateCamera(deltaYaw: number, deltaPitch: number) {
-    if (this.mode !== 'playing') return;
+    if (this.mode !== 'playing' || this.isCoopLiveOverlayOpen) return;
     this.yaw -= deltaYaw;
     this.pitch = THREE.MathUtils.clamp(this.pitch - deltaPitch, -Math.PI / 2.6, Math.PI / 2.6);
   }
@@ -11570,7 +11830,7 @@ export class ArcaneWorldEngine {
         : 26;
     const enemyProjSpeedMult =
       opts.casterId === 'enemy'
-        ? getDiabloDifficultyMultipliers(this.difficultyTier, this.labyrinthStage)
+        ? getDiabloDifficultyMultipliers(this.getEffectiveDifficulty(), this.getEffectiveStage())
             .projectileSpeedMultiplier
         : 1.0;
     const speed = rawSpeed * enemyProjSpeedMult;
@@ -12868,11 +13128,229 @@ export class ArcaneWorldEngine {
     };
   }
 
+  /**
+   * Rebuilds an enemy's 3D mesh, scale, elite ring, orbiting FX, speed, and HP bar in place
+   * so non-host co-op clients ALWAYS match the Host's exact elite/affix/maxHp state!
+   */
+  private rebuildEnemyEliteVisuals(
+    enemy: EnemyActor,
+    targetAffix: EliteAffixId | null,
+    targetMaxHp: number,
+    targetBaseMaxHp?: number
+  ) {
+    const safeMaxHp = Math.max(1, Math.round(targetMaxHp));
+    const prevAffix = enemy.eliteAffix;
+    const isNowElite = targetAffix !== null;
+    enemy.eliteAffix = targetAffix;
+    enemy.isElite = isNowElite;
+    enemy.maxHp = safeMaxHp;
+    if (typeof targetBaseMaxHp === 'number' && Number.isFinite(targetBaseMaxHp) && targetBaseMaxHp > 0) {
+      enemy.baseMaxHp = Math.round(targetBaseMaxHp);
+    }
+
+    if (prevAffix !== targetAffix) {
+      const nextDisplayName = isNowElite ? getShortEnemyName(enemy.archetype) : enemy.name;
+      enemy.name = nextDisplayName;
+
+      // Remove old mesh cleanly
+      this.worldContentGroup.remove(enemy.mesh);
+      this.disposeHierarchy(enemy.mesh);
+
+      const rebuilt = this.createEnemyMesh(enemy.archetype, enemy.name, targetAffix);
+      let eliteFxPivot: THREE.Group | undefined;
+      if (isNowElite && targetAffix) {
+        rebuilt.group.scale.multiplyScalar(1.32);
+        if (this.eliteRingGeo && this.eliteRingMats) {
+          const ring = new THREE.Mesh(this.eliteRingGeo, this.eliteRingMats[targetAffix]);
+          ring.rotation.x = -Math.PI / 2;
+          ring.position.y = 0.04;
+          ring.renderOrder = 2;
+          ring.castShadow = false;
+          ring.receiveShadow = false;
+          ring.userData.sharedEliteAsset = true;
+          rebuilt.group.add(ring);
+        }
+
+        eliteFxPivot = new THREE.Group();
+        eliteFxPivot.position.y = enemy.isFlying ? 0.2 : 1.35;
+        if (targetAffix === 'swift' && this.eliteSwiftConeGeo && this.eliteSwiftMat) {
+          for (let k = 0; k < 3; k++) {
+            const ang = (k / 3) * Math.PI * 2;
+            const streak = new THREE.Mesh(this.eliteSwiftConeGeo, this.eliteSwiftMat);
+            streak.position.set(Math.cos(ang) * 1.15, (k - 1) * 0.14, Math.sin(ang) * 1.15);
+            streak.rotation.set(Math.PI * 0.5, 0, -ang);
+            streak.castShadow = false;
+            streak.receiveShadow = false;
+            streak.userData.sharedEliteAsset = true;
+            eliteFxPivot.add(streak);
+          }
+        } else if (targetAffix === 'vampiric' && this.eliteGemOctaGeo && this.eliteVampiricMat) {
+          for (let k = 0; k < 3; k++) {
+            const ang = (k / 3) * Math.PI * 2;
+            const gem = new THREE.Mesh(this.eliteGemOctaGeo, this.eliteVampiricMat);
+            gem.position.set(Math.cos(ang) * 1.15, 0.12 * (k % 2 === 0 ? 1 : -1), Math.sin(ang) * 1.15);
+            gem.castShadow = false;
+            gem.receiveShadow = false;
+            gem.userData.sharedEliteAsset = true;
+            eliteFxPivot.add(gem);
+          }
+        } else if (targetAffix === 'explosive' && this.eliteGemOctaGeo && this.eliteExplosiveMat) {
+          for (let k = 0; k < 3; k++) {
+            const ang = (k / 3) * Math.PI * 2;
+            const magma = new THREE.Mesh(this.eliteGemOctaGeo, this.eliteExplosiveMat);
+            magma.position.set(Math.cos(ang) * 1.15, 0.12 * (k % 2 === 0 ? 1 : -1), Math.sin(ang) * 1.15);
+            magma.castShadow = false;
+            magma.receiveShadow = false;
+            magma.userData.sharedEliteAsset = true;
+            eliteFxPivot.add(magma);
+          }
+        } else if (targetAffix === 'stone' && this.eliteStoneSlabGeo && this.eliteStoneMat) {
+          for (let k = 0; k < 4; k++) {
+            const ang = (k / 4) * Math.PI * 2;
+            const slab = new THREE.Mesh(this.eliteStoneSlabGeo, this.eliteStoneMat);
+            slab.position.set(Math.cos(ang) * 1.25, 0, Math.sin(ang) * 1.25);
+            slab.rotation.y = -ang + Math.PI * 0.5;
+            slab.castShadow = false;
+            slab.receiveShadow = false;
+            slab.userData.sharedEliteAsset = true;
+            eliteFxPivot.add(slab);
+          }
+        }
+        rebuilt.group.add(eliteFxPivot);
+      }
+
+      rebuilt.group.position.copy(enemy.position);
+      this.worldContentGroup.add(rebuilt.group);
+
+      enemy.mesh = rebuilt.group;
+      enemy.telegraphMesh = rebuilt.telegraphMesh;
+      enemy.chargeTrajectoryLine = rebuilt.chargeTrajectoryLine;
+      enemy.burrowWarningRing = rebuilt.burrowWarningRing;
+      enemy.shieldBarrierMesh = rebuilt.shieldBarrierMesh;
+      enemy.hpBarCanvas = rebuilt.hpBarCanvas;
+      enemy.hpBarTexture = rebuilt.hpBarTexture;
+      enemy.animParts = rebuilt.animParts;
+      enemy.eliteFxPivot = eliteFxPivot;
+
+      // Adjust swift speed bonus cleanly
+      if (prevAffix === 'swift' && targetAffix !== 'swift') {
+        enemy.speed /= 1.32;
+      } else if (prevAffix !== 'swift' && targetAffix === 'swift') {
+        enemy.speed *= 1.32;
+      }
+    }
+
+    enemy.hp = Math.min(enemy.hp, enemy.maxHp);
+    this.drawEnemyHpBarCanvas(
+      enemy.hpBarCanvas,
+      enemy.hpBarTexture,
+      formatEnemyDisplayName(enemy.name, enemy.shieldGuardActive),
+      enemy.hp,
+      enemy.maxHp,
+      enemy.eliteAffix
+    );
+  }
+
+  /**
+   * Called strictly on the authoritative Host when a non-host client reports an `enemy_hit`.
+   * Applies damage directly to the Host's real enemy (preserving exact elite HP, shield guard, and Worm Boss splits)
+   * and returns the authoritative post-hit state for broadcasting back to all peers!
+   */
+  public applyAuthoritativeHitFromClient(data: {
+    enemyId: string;
+    stage: number;
+    damage: number;
+    spellId?: string;
+    stunSec?: number;
+    freezeSec?: number;
+    x?: number;
+    z?: number;
+  }): {
+    hp: number;
+    maxHp: number;
+    baseMaxHp: number;
+    killed: boolean;
+    eliteAffix: EliteAffixId | null;
+    archetype: string;
+    x: number;
+    y: number;
+    z: number;
+    splitOccurred: boolean;
+  } | null {
+    if (
+      this.mapMode !== 'labyrinth' ||
+      this.labyrinthMultiplayerMode !== 'shared' ||
+      data.stage !== this.labyrinthStage
+    ) {
+      return null;
+    }
+    const enemy = this.enemies.find((e) => e.id === data.enemyId);
+    if (!enemy) {
+      if (this.killedEnemyIds.has(data.enemyId)) {
+        return {
+          hp: 0,
+          maxHp: 1,
+          baseMaxHp: 1,
+          killed: true,
+          eliteAffix: null,
+          archetype: 'rat_swarmer',
+          x: data.x ?? 0,
+          y: 0,
+          z: data.z ?? 0,
+          splitOccurred: false,
+        };
+      }
+      return null;
+    }
+
+    const prevCount = this.enemies.length;
+    if (enemy.state !== 'ko' && enemy.hp > 0) {
+      if (data.stunSec && data.stunSec > 0) {
+        enemy.stunTimer = Math.max(enemy.stunTimer, data.stunSec);
+        enemy.state = 'seek';
+      }
+      if (data.freezeSec && data.freezeSec > 0) {
+        enemy.freezeTimer = Math.max(enemy.freezeTimer, data.freezeSec);
+      }
+      this.damageEnemy(
+        enemy,
+        Math.max(1, Math.round(data.damage)),
+        new THREE.Vector3(),
+        0xf97316,
+        true,
+        data.spellId || 'incendio',
+        false,
+        false
+      );
+    }
+
+    const splitOccurred = this.enemies.length > prevCount;
+    if (splitOccurred) {
+      // Force immediate enemy sync so clients spawn the exact split Worm Boss children right away
+      this.enemySyncAccum = 1.0;
+    }
+    return {
+      hp: Math.max(0, Math.round(enemy.hp)),
+      maxHp: enemy.maxHp,
+      baseMaxHp: enemy.baseMaxHp,
+      killed: enemy.state === 'ko' || enemy.hp <= 0,
+      eliteAffix: enemy.eliteAffix ?? null,
+      archetype: enemy.archetype,
+      x: Number(enemy.position.x.toFixed(2)),
+      y: Number(enemy.position.y.toFixed(2)),
+      z: Number(enemy.position.z.toFixed(2)),
+      splitOccurred,
+    };
+  }
+
   public applyRemoteEnemyDamage(data: {
     enemyId: string;
     stage: number;
     hp: number;
     maxHp: number;
+    baseMaxHp?: number;
+    eliteAffix?: EliteAffixId | null;
+    archetype?: string;
     damage: number;
     spellId?: string;
     stunSec?: number;
@@ -12889,7 +13367,31 @@ export class ArcaneWorldEngine {
       return;
     }
     const enemy = this.enemies.find((e) => e.id === data.enemyId);
-    if (!enemy || enemy.state === 'ko' || enemy.hp <= 0) return;
+    if (!enemy || enemy.state === 'ko' || enemy.hp <= 0) {
+      if (data.killed || data.hp <= 0) {
+        this.killedEnemyIds.add(data.enemyId);
+      }
+      return;
+    }
+
+    // Reconcile elite affix & maxHp from Host authority BEFORE applying damage!
+    const diff = computeCoopEnemySyncDiff(
+      {
+        hp: enemy.hp,
+        maxHp: enemy.maxHp,
+        eliteAffix: enemy.eliteAffix ?? null,
+        isKo: false,
+      },
+      {
+        hp: data.hp,
+        maxHp: data.maxHp,
+        eliteAffix: data.eliteAffix,
+        killed: data.killed,
+      }
+    );
+    if (diff.shouldRebuildEliteVisuals) {
+      this.rebuildEnemyEliteVisuals(enemy, diff.nextEliteAffix, diff.nextMaxHp, data.baseMaxHp);
+    }
 
     if (typeof data.x === 'number' && typeof data.z === 'number') {
       enemy.position.x = THREE.MathUtils.lerp(enemy.position.x, data.x, 0.5);
@@ -12905,19 +13407,24 @@ export class ArcaneWorldEngine {
       enemy.freezeTimer = Math.max(enemy.freezeTimer, data.freezeSec);
     }
 
-    const reconciled = reconcileSharedEnemyDamage(
-      enemy.hp,
-      enemy.maxHp,
-      data.damage,
-      data.hp
-    );
-    if (reconciled.damageApplied > 0 || reconciled.isFirstKill) {
-      this.damageEnemy(
-        enemy,
-        reconciled.damageApplied > 0 ? reconciled.damageApplied : enemy.hp,
-        new THREE.Vector3(),
-        0xf97316,
-        true
+    if (diff.shouldKill) {
+      this.damageEnemy(enemy, enemy.hp, new THREE.Vector3(), 0xf97316, true, data.spellId || 'incendio');
+      return;
+    }
+
+    // Snap HP cleanly to Host's authoritative HP (handles both damage AND elite maxHp corrections!)
+    const hpDelta = Math.round(enemy.hp) - diff.nextHp;
+    if (hpDelta > 0) {
+      this.damageEnemy(enemy, hpDelta, new THREE.Vector3(), 0xf97316, true, data.spellId || 'incendio');
+    } else if (diff.nextHp !== Math.round(enemy.hp)) {
+      enemy.hp = diff.nextHp;
+      this.drawEnemyHpBarCanvas(
+        enemy.hpBarCanvas,
+        enemy.hpBarTexture,
+        formatEnemyDisplayName(enemy.name, enemy.shieldGuardActive),
+        enemy.hp,
+        enemy.maxHp,
+        enemy.eliteAffix
       );
     }
   }
@@ -12926,6 +13433,9 @@ export class ArcaneWorldEngine {
     stage: number,
     records: Array<{
       id: string;
+      archetype?: string;
+      eliteAffix?: EliteAffixId | null;
+      baseMaxHp?: number;
       hp: number;
       maxHp: number;
       x: number;
@@ -12933,6 +13443,7 @@ export class ArcaneWorldEngine {
       z: number;
       state: string;
       killed?: boolean;
+      hasSplitWorm?: boolean;
     }>
   ) {
     if (
@@ -12944,25 +13455,94 @@ export class ArcaneWorldEngine {
     }
 
     for (const rec of records) {
-      const enemy = this.enemies.find((e) => e.id === rec.id);
-      if (!enemy || enemy.state === 'ko') continue;
+      let enemy = this.enemies.find((e) => e.id === rec.id);
 
-      if (rec.killed || rec.hp <= 0) {
+      // Spawn missing dynamic enemies from Host (e.g., Worm Boss Phase 2/3 split children!)
+      if (!enemy && !rec.killed && rec.hp > 0 && rec.archetype) {
+        if (this.killedEnemyIds.has(rec.id)) continue;
+        const spawnPos = new THREE.Vector3(rec.x, rec.y, rec.z);
+        enemy = this.spawnSingleEnemy(
+          rec.archetype as EnemyActor['archetype'],
+          spawnPos,
+          this.enemies.length,
+          stage,
+          rec.id,
+          rec.eliteAffix ?? null,
+          0
+        );
+        enemy.maxHp = Math.max(1, Math.round(rec.maxHp));
+        enemy.hp = Math.max(1, Math.min(enemy.maxHp, Math.round(rec.hp)));
+        if (typeof rec.baseMaxHp === 'number' && rec.baseMaxHp > 0) {
+          enemy.baseMaxHp = Math.round(rec.baseMaxHp);
+        }
+        enemy.state = (rec.state as EnemyActor['state']) || 'seek';
+        enemy.hasSplitWorm = Boolean(rec.hasSplitWorm);
+        this.drawEnemyHpBarCanvas(
+          enemy.hpBarCanvas,
+          enemy.hpBarTexture,
+          formatEnemyDisplayName(enemy.name, enemy.shieldGuardActive),
+          enemy.hp,
+          enemy.maxHp,
+          enemy.eliteAffix
+        );
+        continue;
+      }
+
+      if (!enemy || enemy.state === 'ko') {
+        if (rec.killed || rec.hp <= 0) {
+          this.killedEnemyIds.add(rec.id);
+        }
+        continue;
+      }
+
+      const diff = computeCoopEnemySyncDiff(
+        {
+          hp: enemy.hp,
+          maxHp: enemy.maxHp,
+          eliteAffix: enemy.eliteAffix ?? null,
+          isKo: false,
+        },
+        {
+          hp: rec.hp,
+          maxHp: rec.maxHp,
+          eliteAffix: rec.eliteAffix,
+          killed: rec.killed,
+        }
+      );
+
+      if (diff.shouldKill) {
         if (enemy.hp > 0) {
           this.damageEnemy(enemy, enemy.hp, new THREE.Vector3(), 0xf97316, true);
         }
         continue;
       }
 
-      if (rec.hp < enemy.hp) {
-        this.damageEnemy(enemy, enemy.hp - rec.hp, new THREE.Vector3(), 0xf97316, true);
+      if (diff.shouldRebuildEliteVisuals) {
+        this.rebuildEnemyEliteVisuals(enemy, diff.nextEliteAffix, diff.nextMaxHp, rec.baseMaxHp);
+      }
+
+      if (diff.hpChanged) {
+        if (diff.nextHp < Math.round(enemy.hp)) {
+          this.damageEnemy(enemy, Math.round(enemy.hp) - diff.nextHp, new THREE.Vector3(), 0xf97316, true);
+        } else {
+          // Authoritative HP correction upward (e.g. vampiric elite heal or initial elite maxHp sync)
+          enemy.hp = diff.nextHp;
+          this.drawEnemyHpBarCanvas(
+            enemy.hpBarCanvas,
+            enemy.hpBarTexture,
+            formatEnemyDisplayName(enemy.name, enemy.shieldGuardActive),
+            enemy.hp,
+            enemy.maxHp,
+            enemy.eliteAffix
+          );
+        }
       }
 
       if (typeof rec.x === 'number' && typeof rec.z === 'number') {
         const dist = Math.hypot(rec.x - enemy.position.x, rec.z - enemy.position.z);
-        if (dist > 0.35 && dist < 35) {
-          enemy.position.x = THREE.MathUtils.lerp(enemy.position.x, rec.x, 0.35);
-          enemy.position.z = THREE.MathUtils.lerp(enemy.position.z, rec.z, 0.35);
+        if (dist > 0.35 && dist < 40) {
+          enemy.position.x = THREE.MathUtils.lerp(enemy.position.x, rec.x, 0.4);
+          enemy.position.z = THREE.MathUtils.lerp(enemy.position.z, rec.z, 0.4);
           enemy.mesh.position.copy(enemy.position);
         }
       }
@@ -12970,6 +13550,296 @@ export class ArcaneWorldEngine {
         enemy.state = 'seek';
       }
     }
+  }
+
+  /**
+   * Exports a complete, 100% authoritative snapshot of the current world state for:
+   * 1) Syncing joining/reconnecting co-op partners
+   * 2) Saving the Host's co-op progress locally for resuming from the exact same spot
+   */
+  public exportCoopWorldSnapshot(meta: {
+    roomCode: string;
+    hostProfileId: string;
+    hostName: string;
+  }): CoopWorldSnapshot {
+    return {
+      version: 1,
+      savedAtMs: Date.now(),
+      roomCode: meta.roomCode,
+      hostProfileId: meta.hostProfileId,
+      hostName: meta.hostName,
+      mapMode: this.mapMode,
+      labyrinthStage: this.labyrinthStage,
+      difficultyTier: this.difficultyTier,
+      labyrinthMultiplayerMode: this.labyrinthMultiplayerMode,
+      enemies: this.enemies.map((e) => ({
+        id: e.id,
+        archetype: e.archetype,
+        stage: this.labyrinthStage,
+        hp: Math.max(0, Math.round(e.hp)),
+        maxHp: e.maxHp,
+        baseMaxHp: e.baseMaxHp,
+        x: Number(e.position.x.toFixed(2)),
+        y: Number(e.position.y.toFixed(2)),
+        z: Number(e.position.z.toFixed(2)),
+        state: e.state,
+        killed: e.state === 'ko' || e.hp <= 0,
+        eliteAffix: e.eliteAffix ?? null,
+        hasSplitWorm: Boolean(e.hasSplitWorm),
+      })),
+      killedEnemyIds: Array.from(this.killedEnemyIds),
+      campfires: this.campfires.map((cf) => ({
+        id: cf.id,
+        x: Number(cf.position.x.toFixed(2)),
+        z: Number(cf.position.z.toFixed(2)),
+        isLit: cf.isLit,
+      })),
+      bed: this.playerBed
+        ? {
+            id: this.playerBed.id,
+            x: Number(this.playerBed.position.x.toFixed(2)),
+            z: Number(this.playerBed.position.z.toFixed(2)),
+            rotY: Number(this.playerBed.rotY.toFixed(2)),
+          }
+        : null,
+      builtWalls: this.builtWalls.map((w) => ({
+        id: w.id,
+        x: Number(w.x.toFixed(2)),
+        z: Number(w.z.toFixed(2)),
+        rotY: Number(w.rotY.toFixed(2)),
+        isBuilt: w.isBuilt,
+      })),
+      openedChestIds: this.chests.filter((c) => c.opened || c.looted).map((c) => c.id),
+      activatedRuneButtonIds: this.runeButtons.filter((b) => b.activated).map((b) => b.id),
+      triggeredFloorTrapIds: this.floorTraps.filter((t) => t.triggered).map((t) => t.id),
+      disabledLaserTrapIds: this.laserTraps.filter((l) => l.cooldown > 0).map((l) => l.id),
+      harvestedNodes: this.harvestNodes
+        .filter((n) => n.cooldown > 0)
+        .map((n) => ({ id: n.id, cooldown: Number(n.cooldown.toFixed(1)) })),
+      explodedBarrelIds: this.props
+        .filter((p) => p.kind === 'barrel' && p.explodedTimer > 0)
+        .map((p) => p.id),
+      critters: this.ambientCritters.map((c) => ({
+        id: c.id,
+        kind: c.kind,
+        alive: c.alive,
+        respawnTimer: Number(Math.max(0, c.respawnTimer).toFixed(1)),
+      })),
+      droppedLoot: this.lootDrops
+        .filter((d) => Boolean(d.syncId))
+        .map((d) => ({
+          syncId: d.syncId!,
+          reagentId: d.reagentId,
+          amount: d.amount,
+          x: Number(d.position.x.toFixed(2)),
+          z: Number(d.position.z.toFixed(2)),
+        })),
+    };
+  }
+
+  /**
+   * Restores a complete Host-authoritative world snapshot locally:
+   * - Exact enemies, elite affixes, HP, dead/alive states, Worm Boss split children
+   * - Campfires (lit/unlit), bed, wooden walls, opened chests, unlocked rune gates/buttons,
+   *   triggered traps, disabled lasers, harvested trees/herbs, exploded barrels, ambient critters, dropped loot
+   * - Spawns the player beside the campfire if one exists (or stage entrance otherwise) when requested!
+   */
+  public importCoopWorldSnapshot(
+    snapshot: CoopWorldSnapshot,
+    opts: { spawnAtCampfireIfPresent?: boolean; preserveLocalPositionIfSameStage?: boolean } = {}
+  ): { spawnedAtCampfire: boolean } {
+    const prevStage = this.labyrinthStage;
+    const prevMapMode = this.mapMode;
+    const prevPos = this.playerPos.clone();
+
+    this.difficultyTier = snapshot.difficultyTier;
+    this.labyrinthMultiplayerMode = snapshot.labyrinthMultiplayerMode;
+    this.loadMapMode(snapshot.mapMode, snapshot.labyrinthStage, true);
+
+    const killedSet = new Set<string>(snapshot.killedEnemyIds);
+    const snapEnemyMap = new Map(snapshot.enemies.map((e) => [e.id, e]));
+
+    // 1. Reconcile all deterministic enemies spawned by loadMapMode
+    for (let i = this.enemies.length - 1; i >= 0; i--) {
+      const localEnemy = this.enemies[i];
+      const hostRec = snapEnemyMap.get(localEnemy.id);
+      if (killedSet.has(localEnemy.id) || (hostRec && (hostRec.killed || hostRec.hp <= 0))) {
+        this.killedEnemyIds.add(localEnemy.id);
+        this.worldContentGroup.remove(localEnemy.mesh);
+        this.disposeHierarchy(localEnemy.mesh);
+        this.enemies.splice(i, 1);
+        continue;
+      }
+      if (hostRec) {
+        this.rebuildEnemyEliteVisuals(
+          localEnemy,
+          hostRec.eliteAffix,
+          hostRec.maxHp,
+          hostRec.baseMaxHp
+        );
+        localEnemy.hp = Math.max(1, Math.min(localEnemy.maxHp, Math.round(hostRec.hp)));
+        localEnemy.position.set(hostRec.x, hostRec.y, hostRec.z);
+        localEnemy.mesh.position.copy(localEnemy.position);
+        localEnemy.state = (hostRec.state as EnemyActor['state']) || localEnemy.state;
+        localEnemy.hasSplitWorm = Boolean(hostRec.hasSplitWorm);
+        this.drawEnemyHpBarCanvas(
+          localEnemy.hpBarCanvas,
+          localEnemy.hpBarTexture,
+          formatEnemyDisplayName(localEnemy.name, localEnemy.shieldGuardActive),
+          localEnemy.hp,
+          localEnemy.maxHp,
+          localEnemy.eliteAffix
+        );
+      }
+    }
+
+    // 2. Spawn any Host enemies not present locally (e.g. split Worm Boss children!)
+    for (const hostRec of snapshot.enemies) {
+      if (hostRec.killed || hostRec.hp <= 0 || killedSet.has(hostRec.id)) {
+        this.killedEnemyIds.add(hostRec.id);
+        continue;
+      }
+      if (this.enemies.some((e) => e.id === hostRec.id)) continue;
+      const spawned = this.spawnSingleEnemy(
+        hostRec.archetype as EnemyActor['archetype'],
+        new THREE.Vector3(hostRec.x, hostRec.y, hostRec.z),
+        this.enemies.length,
+        snapshot.labyrinthStage,
+        hostRec.id,
+        hostRec.eliteAffix,
+        0
+      );
+      spawned.maxHp = Math.max(1, Math.round(hostRec.maxHp));
+      spawned.hp = Math.max(1, Math.min(spawned.maxHp, Math.round(hostRec.hp)));
+      spawned.baseMaxHp = Math.max(1, Math.round(hostRec.baseMaxHp));
+      spawned.state = (hostRec.state as EnemyActor['state']) || 'seek';
+      spawned.hasSplitWorm = Boolean(hostRec.hasSplitWorm);
+      this.drawEnemyHpBarCanvas(
+        spawned.hpBarCanvas,
+        spawned.hpBarTexture,
+        formatEnemyDisplayName(spawned.name, spawned.shieldGuardActive),
+        spawned.hp,
+        spawned.maxHp,
+        spawned.eliteAffix
+      );
+    }
+
+    // 3. Restore Campfires (with exact lit state)
+    for (const cf of snapshot.campfires) {
+      const actor = this.placeCampfire(new THREE.Vector3(cf.x, 0, cf.z), cf.id, true);
+      if (cf.isLit) {
+        this.igniteCampfire(actor, true, true);
+      }
+    }
+
+    // 4. Restore Bed
+    if (snapshot.bed) {
+      this.placeBed(
+        new THREE.Vector3(snapshot.bed.x, 0, snapshot.bed.z),
+        snapshot.bed.rotY,
+        snapshot.bed.id,
+        true
+      );
+    }
+
+    // 5. Restore Wooden Walls (already built)
+    for (const w of snapshot.builtWalls) {
+      this.placeWoodenWall(new THREE.Vector3(w.x, 0, w.z), w.rotY, w.id, w.isBuilt);
+    }
+
+    // 6. Restore Opened Chests
+    for (const chestId of snapshot.openedChestIds) {
+      const chest = this.chests.find((c) => c.id === chestId);
+      if (chest && !chest.looted) {
+        this.lootTreasureChest(chest, true);
+      }
+    }
+
+    // 7. Restore Rune Buttons & Gates
+    for (const btnId of snapshot.activatedRuneButtonIds) {
+      this.activateRuneButton(btnId, true);
+    }
+
+    // 8. Restore Floor Traps & Laser Traps
+    for (const trapId of snapshot.triggeredFloorTrapIds) {
+      const trap = this.floorTraps.find((t) => t.id === trapId);
+      if (trap && !trap.triggered) {
+        this.triggerFloorTrap(trap, true);
+      }
+    }
+    for (const laserId of snapshot.disabledLaserTrapIds) {
+      const laser = this.laserTraps.find((l) => l.id === laserId);
+      if (laser && laser.cooldown <= 0) {
+        this.triggerLaserBeamTrap(laser, true);
+      }
+    }
+
+    // 9. Restore Harvested Trees / Herbs
+    for (const h of snapshot.harvestedNodes) {
+      const node = this.harvestNodes.find((n) => n.id === h.id);
+      if (node) {
+        node.cooldown = h.cooldown;
+        node.mesh.visible = h.cooldown <= 0;
+      }
+    }
+
+    // 10. Restore Exploded Barrels
+    for (const barrelId of snapshot.explodedBarrelIds) {
+      const prop = this.props.find((p) => p.id === barrelId);
+      if (prop && prop.explodedTimer <= 0) {
+        prop.explodedTimer = BARREL_RESPAWN_SEC;
+        prop.mesh.visible = false;
+      }
+    }
+
+    // 11. Restore Ambient Critters (Birds & Scarabs)
+    for (const cr of snapshot.critters) {
+      const localCritter = this.ambientCritters.find((c) => c.id === cr.id);
+      if (localCritter) {
+        localCritter.alive = cr.alive;
+        localCritter.mesh.visible = cr.alive;
+        localCritter.respawnTimer = cr.alive ? 0 : Math.max(0.5, cr.respawnTimer);
+      }
+    }
+
+    // 12. Restore Synced Dropped Loot
+    for (const drop of snapshot.droppedLoot) {
+      if (!this.lootDrops.some((d) => d.syncId === drop.syncId)) {
+        this.spawnLootAt(
+          new THREE.Vector3(drop.x, 0, drop.z),
+          drop.reagentId,
+          drop.reagentId,
+          drop.amount,
+          undefined,
+          { syncId: drop.syncId, localPickupLockSec: 0, groundYOverride: DROP_FLOOR_Y }
+        );
+      }
+    }
+
+    // 13. Resolve Player Spawn Position (at Campfire if present, otherwise Stage Start)
+    let spawnedAtCampfire = false;
+    if (
+      opts.preserveLocalPositionIfSameStage &&
+      prevMapMode === snapshot.mapMode &&
+      prevStage === snapshot.labyrinthStage
+    ) {
+      this.playerPos.copy(prevPos);
+    } else if (opts.spawnAtCampfireIfPresent) {
+      const resolved = resolveCoopResumeSpawnPosition(
+        snapshot,
+        this.labyrinthStartX,
+        this.labyrinthStartZ
+      );
+      this.playerPos.set(resolved.x, 0, resolved.z);
+      if (this.mapMode === 'labyrinth') {
+        this.resolveLabyrinthCollisions(this.playerPos);
+      }
+      spawnedAtCampfire = resolved.atCampfire;
+    }
+
+    this.camera.position.set(this.playerPos.x, 1.72, this.playerPos.z);
+    this.pushHudSnapshot();
+    return { spawnedAtCampfire };
   }
 
   public spawnLootAt(
@@ -13373,19 +14243,19 @@ export class ArcaneWorldEngine {
     const isDayStage = this.isCurrentDayStage();
 
     if (isDayStage) {
-      // Daytime Flying Birds (Day Levels 0, 1, 2 & Arena — 3 zones on Normal/Nightmare, 5 distinct well-spaced zones on Kids)
+      // Daytime Flying Birds (Day Levels 0, 1, 2 & Arena — 3 zones on Arena & Normal/Nightmare, 5 distinct well-spaced zones on Kids)
       const birdCount =
-        this.difficultyTier === 0
+        this.mapMode === 'arena'
+          ? 3
+          : this.difficultyTier === 0
           ? Math.ceil(AMBIENT_BIRD_ZONE_COUNT * 1.5)
           : AMBIENT_BIRD_ZONE_COUNT;
       const zoneCenters: Array<{ x: number; z: number; halfSpan: number }> = [];
       if (this.mapMode === 'arena') {
         const arenaBirdZones: Array<{ x: number; z: number; halfSpan: number }> = [
-          { x: -16, z: -6, halfSpan: 6.0 },
-          { x: 16, z: -4, halfSpan: 6.0 },
-          { x: 0, z: -21, halfSpan: 6.0 },
-          { x: -14, z: 13, halfSpan: 6.0 },
-          { x: 15, z: 12, halfSpan: 6.0 },
+          { x: -22, z: -14, halfSpan: 8.0 },
+          { x: 22, z: 10, halfSpan: 8.0 },
+          { x: 0, z: -28, halfSpan: 8.0 },
         ];
         for (let i = 0; i < birdCount; i++) {
           zoneCenters.push(arenaBirdZones[i % arenaBirdZones.length]);
@@ -13660,9 +14530,20 @@ export class ArcaneWorldEngine {
   }
 
   private updateAmbientCritters(dt: number) {
+    const waitForHostRespawn =
+      this.mapMode === 'labyrinth' &&
+      this.labyrinthMultiplayerMode === 'shared' &&
+      this.remoteMeshes.size > 0 &&
+      !this.isMultiplayerHost;
+
     for (const c of this.ambientCritters) {
       if (!c.alive) {
         c.respawnTimer -= dt;
+        if (waitForHostRespawn) {
+          // Non-host waits for Host's authoritative critter_respawn event
+          if (c.respawnTimer < 0.5) c.respawnTimer = 0.5;
+          continue;
+        }
         if (c.respawnTimer <= 0) {
           c.alive = true;
           c.mesh.visible = true;
@@ -13683,6 +14564,16 @@ export class ArcaneWorldEngine {
             c.position.y = c.yPos;
             c.mesh.position.copy(c.position);
             this.orientScarabOnWall(c);
+          }
+          if (this.mapMode === 'labyrinth' && this.labyrinthMultiplayerMode === 'shared') {
+            this.emitWorldEvent({
+              kind: 'critter_respawn',
+              stage: this.labyrinthStage,
+              targetId: c.id,
+              x: Number(c.position.x.toFixed(2)),
+              y: Number(c.position.y.toFixed(2)),
+              z: Number(c.position.z.toFixed(2)),
+            });
           }
         }
         continue;
@@ -13785,7 +14676,7 @@ export class ArcaneWorldEngine {
     }
   }
 
-  private killAmbientCritter(critter: AmbientCritterActor) {
+  private killAmbientCritter(critter: AmbientCritterActor, fromRemote = false) {
     if (!critter.alive) return;
     critter.alive = false;
     critter.mesh.visible = false;
@@ -13800,6 +14691,10 @@ export class ArcaneWorldEngine {
     }
     audioEngine.playHeavyImpact(false);
 
+    if (fromRemote) {
+      return;
+    }
+
     // Award small XP (+18 XP) + floating XP text
     this.callbacks.onXpGain(AMBIENT_CRITTER_XP_REWARD);
     this.spawnFloatingXpText(critter.position, AMBIENT_CRITTER_XP_REWARD);
@@ -13811,7 +14706,30 @@ export class ArcaneWorldEngine {
     }
     dropPos.y = 0;
     const reagentId: ReagentId = critter.kind === 'bird' ? 'bird_meat' : 'scarab_meat';
-    this.spawnLootAt(dropPos, reagentId, reagentId, 1);
+    const isSharedCoop = this.mapMode === 'labyrinth' && this.labyrinthMultiplayerMode === 'shared';
+    const syncId = isSharedCoop
+      ? `critter_loot_${critter.id}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`
+      : undefined;
+    this.spawnLootAt(dropPos, reagentId, reagentId, 1, undefined, syncId ? { syncId } : undefined);
+
+    if (isSharedCoop) {
+      this.emitWorldEvent({
+        kind: 'critter_kill',
+        stage: this.labyrinthStage,
+        targetId: critter.id,
+        x: Number(dropPos.x.toFixed(2)),
+        z: Number(dropPos.z.toFixed(2)),
+      });
+      if (syncId) {
+        this.callbacks.onMultiplayerLootDrop?.({
+          syncId,
+          reagentId,
+          amount: 1,
+          x: Number(dropPos.x.toFixed(2)),
+          z: Number(dropPos.z.toFixed(2)),
+        });
+      }
+    }
   }
 
   public applyRemoteWorldEvent(ev: SharedWorldEventPayload) {
@@ -13881,7 +14799,10 @@ export class ArcaneWorldEngine {
         this.placeCampfire(pos, ev.targetId, true);
       }
     } else if (ev.kind === 'campfire_light') {
-      const cf = this.campfires.find((c) => c.id === ev.targetId);
+      let cf = this.campfires.find((c) => c.id === ev.targetId) || this.campfires[this.campfires.length - 1];
+      if (!cf && typeof ev.x === 'number' && typeof ev.z === 'number') {
+        cf = this.placeCampfire(new THREE.Vector3(ev.x, 0, ev.z), ev.targetId, true);
+      }
       if (cf && !cf.isLit) {
         this.igniteCampfire(cf, true);
       }
@@ -13913,7 +14834,24 @@ export class ArcaneWorldEngine {
       if (chest && !chest.looted) {
         this.lootTreasureChest(chest, true);
       }
+    } else if (ev.kind === 'critter_kill') {
+      const critter = this.ambientCritters.find((c) => c.id === ev.targetId);
+      if (critter && critter.alive) {
+        this.killAmbientCritter(critter, true);
+      }
+    } else if (ev.kind === 'critter_respawn') {
+      const critter = this.ambientCritters.find((c) => c.id === ev.targetId);
+      if (critter) {
+        critter.alive = true;
+        critter.mesh.visible = true;
+        critter.respawnTimer = 0;
+        if (typeof ev.x === 'number' && typeof ev.z === 'number') {
+          critter.position.set(ev.x, ev.y ?? critter.position.y, ev.z);
+          critter.mesh.position.copy(critter.position);
+        }
+      }
     }
+    this.callbacks.onCoopProgressMutated?.();
   }
 
   /**
@@ -14620,7 +15558,7 @@ export class ArcaneWorldEngine {
       // Cave Bear Fear Mechanic ("твой герой убегает назад 1.5 секунды. Типа механика страха"):
       moveZ = -1;
       moveX = 0;
-    } else if (this.playerStunTimer <= 0) {
+    } else if (this.playerStunTimer <= 0 && !this.isCoopLiveOverlayOpen) {
       if (this.keysHeld.has('KeyW') || this.keysHeld.has('ArrowUp')) moveZ += 1;
       if (this.keysHeld.has('KeyS') || this.keysHeld.has('ArrowDown')) moveZ -= 1;
       if (this.keysHeld.has('KeyD') || this.keysHeld.has('ArrowRight')) moveX += 1;
@@ -15194,7 +16132,7 @@ export class ArcaneWorldEngine {
           zone.elapsedTime,
           i,
           lineCount,
-          this.difficultyTier
+          this.getEffectiveDifficulty()
         );
         const spikeGroup = zone.lineGroups[i];
         const warningMat = zone.lineWarnStrips[i].material as THREE.MeshBasicMaterial;
@@ -15233,7 +16171,7 @@ export class ArcaneWorldEngine {
             if (this.isSleepingOnBed) {
               this.isSleepingOnBed = false;
             }
-            const dmg = getSpikeTrapDamage(this.labyrinthStage, this.difficultyTier);
+            const dmg = getSpikeTrapDamage(this.getEffectiveStage(), this.getEffectiveDifficulty());
             this.hp = Math.max(0, this.hp - dmg);
             this.tookDamageThisStage = true;
             zone.hitCooldown = 0.6;
@@ -15885,6 +16823,9 @@ export class ArcaneWorldEngine {
         }
         enemy.mesh.rotation.y += dt * 8;
         (enemy.telegraphMesh.material as THREE.MeshBasicMaterial).opacity = 0;
+        if (enemy.archetype !== 'boss_totem') {
+          this.clampEnemyPositionToPlayableBounds(enemy.position);
+        }
         enemy.mesh.position.copy(enemy.position);
         if ((enemy.levitateTimer ?? 0) > 0) {
           enemy.mesh.position.y = enemy.position.y + 1.35 + Math.sin(enemy.animPhase * 2) * 0.15;
@@ -16037,9 +16978,7 @@ export class ArcaneWorldEngine {
           if (enemy.emergeTargetPos) {
             enemy.position.x = enemy.emergeTargetPos.x;
             enemy.position.z = enemy.emergeTargetPos.z;
-            if (this.mapMode === 'labyrinth') {
-              this.resolveLabyrinthCollisions(enemy.position, 0.85);
-            }
+            this.clampEnemyPositionToPlayableBounds(enemy.position);
           }
           enemy.mesh.visible = true;
           enemy.mesh.position.copy(enemy.position);
@@ -16104,8 +17043,9 @@ export class ArcaneWorldEngine {
             0,
             aggroTargetZ + (Math.random() - 0.5) * 2.2
           );
-          if (this.mapMode === 'labyrinth') {
-            this.resolveLabyrinthCollisions(enemy.emergeTargetPos, 0.85);
+          this.clampEnemyPositionToPlayableBounds(enemy.emergeTargetPos);
+          if (enemy.burrowTargetPos) {
+            enemy.burrowTargetPos.copy(enemy.emergeTargetPos);
           }
           this.spawnParticles(_v1.copy(enemy.position).setY(0.8), 0x78350f, 22, 5.5);
           enemy.mesh.visible = false;
@@ -16206,12 +17146,10 @@ export class ArcaneWorldEngine {
           if (enemy.leechGlowTimer <= 0) {
             tMat.opacity = 0;
             enemy.position.set(targetPos.x, 0, targetPos.z);
+            this.clampEnemyPositionToPlayableBounds(enemy.position);
             if (enemy.burrowWarningRing) {
               enemy.burrowWarningRing.visible = false;
               enemy.burrowWarningRing.scale.setScalar(1.0);
-            }
-            if (this.mapMode === 'labyrinth') {
-              this.resolveLabyrinthCollisions(enemy.position, 0.85);
             }
             const dAfterJump = Math.hypot(
               this.playerPos.x - enemy.position.x,
@@ -16302,11 +17240,65 @@ export class ArcaneWorldEngine {
         if (enemy.teleportTimer <= 0) {
           enemy.teleportTimer = 7.0;
           this.spawnParticles(_v1.copy(enemy.position).setY(1.8), 0x38bdf8, 28, 7);
-          const candidateX = [-24, -14, 0, 14, 24];
-          const chosenX = candidateX[Math.floor(Math.random() * candidateX.length)];
-          const chosenZ = this.labyrinthGoalPos.z + 10 + Math.random() * 14;
-          enemy.position.set(chosenX, enemy.isFlying ? enemy.flyHeight : 0, chosenZ);
-          this.resolveLabyrinthCollisions(enemy.position, 0.85);
+          const flyY = enemy.isFlying ? enemy.flyHeight : 0;
+          if (this.mapMode === 'arena') {
+            const tpAngle = Math.random() * Math.PI * 2;
+            const tpRadius = 9.0 + Math.random() * 6.5;
+            enemy.position.set(
+              aggroTargetX + Math.cos(tpAngle) * tpRadius,
+              flyY,
+              aggroTargetZ + Math.sin(tpAngle) * tpRadius
+            );
+            this.clampEnemyPositionToPlayableBounds(enemy.position);
+          } else {
+            const activeWalls = this.getActiveLabyrinthWalls();
+            const candidateX = [-24, -14, 0, 14, 24];
+            const chosenX = candidateX[Math.floor(Math.random() * candidateX.length)];
+            const chosenZ = this.labyrinthGoalPos.z + 10 + Math.random() * 14;
+            enemy.position.set(chosenX, flyY, chosenZ);
+            this.clampEnemyPositionToPlayableBounds(enemy.position);
+            if (
+              segmentHitsWall(
+                aggroTargetX,
+                aggroTargetZ,
+                enemy.position.x,
+                enemy.position.z,
+                activeWalls,
+                0.85
+              )
+            ) {
+              // Fallback: clamp near the player within 9m on the same side of walls
+              let foundClear = false;
+              const baseAng = Math.random() * Math.PI * 2;
+              for (let step = 0; step < 8; step++) {
+                const ang = baseAng + (step * Math.PI) / 4;
+                const dist = 6.5 + (step % 2) * 2.0; // within 9m
+                enemy.position.set(
+                  aggroTargetX + Math.cos(ang) * dist,
+                  flyY,
+                  aggroTargetZ + Math.sin(ang) * dist
+                );
+                this.clampEnemyPositionToPlayableBounds(enemy.position);
+                if (
+                  !segmentHitsWall(
+                    aggroTargetX,
+                    aggroTargetZ,
+                    enemy.position.x,
+                    enemy.position.z,
+                    activeWalls,
+                    0.85
+                  )
+                ) {
+                  foundClear = true;
+                  break;
+                }
+              }
+              if (!foundClear) {
+                enemy.position.set(aggroTargetX, flyY, aggroTargetZ);
+                this.clampEnemyPositionToPlayableBounds(enemy.position);
+              }
+            }
+          }
           enemy.mesh.position.copy(enemy.position);
           this.spawnParticles(_v1.copy(enemy.position).setY(1.8), 0xf97316, 28, 7);
         }
@@ -16345,6 +17337,19 @@ export class ArcaneWorldEngine {
           const nextX = enemy.position.x + enemy.chargeDir.x * dashSpeed * dt;
           const nextZ = enemy.position.z + enemy.chargeDir.z * dashSpeed * dt;
           if (
+            this.mapMode === 'labyrinth' &&
+            segmentHitsWall(
+              enemy.position.x,
+              enemy.position.z,
+              nextX,
+              enemy.position.z,
+              this.getActiveLabyrinthWalls(),
+              0.85
+            )
+          ) {
+            enemy.chargeActiveTimer = 0;
+            this.spawnParticles(_v1.copy(enemy.position).setY(1.2), 0xf59e0b, 18, 5.5);
+          } else if (
             this.mapMode === 'labyrinth' &&
             segmentHitsWall(
               enemy.position.x,
@@ -16392,9 +17397,7 @@ export class ArcaneWorldEngine {
             enemy.stateTimer = 1.1;
             (enemy.telegraphMesh.material as THREE.MeshBasicMaterial).opacity = 0;
           }
-          if (this.mapMode === 'labyrinth') {
-            this.resolveLabyrinthCollisions(enemy.position, 0.85);
-          }
+          this.clampEnemyPositionToPlayableBounds(enemy.position);
           enemy.mesh.position.copy(enemy.position);
           if ((enemy.levitateTimer ?? 0) > 0) {
             enemy.mesh.position.y = enemy.position.y + 1.35 + Math.sin(enemy.animPhase * 2) * 0.15;
@@ -16452,9 +17455,7 @@ export class ArcaneWorldEngine {
             enemy.position.x += (dirToPlayer.x + perpX) * enemy.speed * moveSlowFactor * dt;
             enemy.position.z += (dirToPlayer.z + perpZ) * enemy.speed * moveSlowFactor * dt;
           }
-          if (this.mapMode === 'labyrinth') {
-            this.resolveLabyrinthCollisions(enemy.position, 0.85);
-          }
+          this.clampEnemyPositionToPlayableBounds(enemy.position);
           enemy.mesh.position.copy(enemy.position);
           if ((enemy.levitateTimer ?? 0) > 0) {
             enemy.mesh.position.y = enemy.position.y + 1.35 + Math.sin(enemy.animPhase * 2) * 0.15;
@@ -16599,11 +17600,15 @@ export class ArcaneWorldEngine {
               // Rare jump once every 25s: glow bright red & fly for 1.0 second showing red landing circle on the floor!
               enemy.leechGlowTimer = WORM_LEECH_GLOW_DURATION_SEC;
               enemy.leechJumpCooldown = WORM_LEECH_JUMP_COOLDOWN_SEC;
-              enemy.leechJumpStartPos = enemy.position.clone();
-              enemy.leechJumpTargetPos = new THREE.Vector3(aggroTargetX, 0, aggroTargetZ);
-              if (this.mapMode === 'labyrinth') {
-                this.resolveLabyrinthCollisions(enemy.leechJumpTargetPos, 0.85);
+              if (!enemy.leechJumpStartPos) {
+                enemy.leechJumpStartPos = new THREE.Vector3();
               }
+              enemy.leechJumpStartPos.copy(enemy.position);
+              if (!enemy.leechJumpTargetPos) {
+                enemy.leechJumpTargetPos = new THREE.Vector3();
+              }
+              enemy.leechJumpTargetPos.set(aggroTargetX, 0, aggroTargetZ);
+              this.clampEnemyPositionToPlayableBounds(enemy.leechJumpTargetPos);
               if (enemy.burrowWarningRing) {
                 enemy.burrowWarningRing.visible = true;
                 enemy.burrowWarningRing.position.set(
@@ -17085,7 +18090,7 @@ export class ArcaneWorldEngine {
             });
           } else if (enemy.archetype === 'dark_kiter') {
             enemy.attackCycle = (enemy.attackCycle + 1) % 2;
-            const stageNum = this.mapMode === 'labyrinth' ? this.labyrinthStage : this.wave;
+            const stageNum = this.getEffectiveStage();
             const kiterAngles = getDarkKiterVolleyAngles(stageNum, enemy.attackCycle);
             for (const ang of kiterAngles) {
               const cosA = Math.cos(ang);
@@ -17160,16 +18165,16 @@ export class ArcaneWorldEngine {
               ? 2.6
               : 2.0 + Math.random() * 1.1;
           const cadenceMult = getDiabloDifficultyMultipliers(
-            this.difficultyTier,
-            this.labyrinthStage
+            this.getEffectiveDifficulty(),
+            this.getEffectiveStage()
           ).attackCadenceMultiplier;
           enemy.stateTimer = baseCadence / cadenceMult;
           enemy.strafeDir *= -1;
         }
       }
 
-      if (this.mapMode === 'labyrinth' && enemy.archetype !== 'boss_totem') {
-        this.resolveLabyrinthCollisions(enemy.position, 0.85);
+      if (enemy.archetype !== 'boss_totem') {
+        this.clampEnemyPositionToPlayableBounds(enemy.position);
       }
       enemy.mesh.position.copy(enemy.position);
       if ((enemy.levitateTimer ?? 0) > 0) {
@@ -17177,12 +18182,42 @@ export class ArcaneWorldEngine {
       }
     }
 
-    // Only auto-spawn endless waves in Arena mode
-    if (this.mapMode === 'arena' && this.enemies.length === 0) {
-      this.waveSpawnTimer += dt;
-      if (this.waveSpawnTimer > 2.2) {
-        this.waveSpawnTimer = 0;
-        this.spawnEnemyWave(this.wave + 1);
+    // Progressive 22-Wave (+ Endless Diablo+) Arena state machine
+    if (this.mapMode === 'arena') {
+      if (this.arenaPhase === 'combat') {
+        let anyAlive = false;
+        for (let i = 0; i < this.enemies.length; i++) {
+          if (this.enemies[i].state !== 'ko') {
+            anyAlive = true;
+            break;
+          }
+        }
+        if (!anyAlive) {
+          this.arenaPhase = 'intermission';
+          this.arenaIntermissionTimer = ARENA_INTERMISSION_SEC;
+          audioEngine.playVictoryFanfare();
+          this.lastCastBanner = {
+            spellName:
+              this.wave === ARENA_TOTAL_PROGRESSION_WAVES
+                ? `🏆 ВСЕ ${ARENA_TOTAL_PROGRESSION_WAVES} ВОЛН АРЕНЫ ПРОЙДЕНЫ! Открыт бесконечный режим Кошмар+!`
+                : `✅ Волна ${this.wave} зачищена! Передышка ${Math.round(ARENA_INTERMISSION_SEC)} сек.`,
+            qualityPercent: 100,
+            damage: 0,
+            detail: '',
+            color: '#22c55e',
+            timestamp: performance.now(),
+          };
+          this.pushHudSnapshot();
+        }
+      } else if (this.arenaPhase === 'intermission') {
+        const prevSec = Math.ceil(this.arenaIntermissionTimer);
+        this.arenaIntermissionTimer = Math.max(0, this.arenaIntermissionTimer - dt);
+        const nextSec = Math.ceil(this.arenaIntermissionTimer);
+        if (this.arenaIntermissionTimer <= 0) {
+          this.startNextArenaWave();
+        } else if (nextSec !== prevSec) {
+          this.pushHudSnapshot();
+        }
       }
     }
 
@@ -17699,13 +18734,29 @@ export class ArcaneWorldEngine {
           this.resolveLabyrinthCollisions(childPos, 0.85);
         }
         const childId = `${enemy.id}_split_${childArchetype}_${idx}`;
+        const childWaveNum =
+          this.mapMode === 'arena' ? this.getEffectiveStage() * 2 : this.labyrinthStage;
         const childActor = this.spawnSingleEnemy(
           childArchetype,
           childPos,
           this.enemies.length + idx,
-          this.labyrinthStage,
+          childWaveNum,
           childId
         );
+        if (this.mapMode === 'arena' && this.arenaEndlessCycle > 0) {
+          const endlessMult = 1 + this.arenaEndlessCycle * 0.15;
+          childActor.baseMaxHp = Math.round(childActor.baseMaxHp * endlessMult);
+          childActor.maxHp = Math.round(childActor.maxHp * endlessMult);
+          childActor.hp = childActor.maxHp;
+          this.drawEnemyHpBarCanvas(
+            childActor.hpBarCanvas,
+            childActor.hpBarTexture,
+            formatEnemyDisplayName(childActor.name, childActor.shieldGuardActive),
+            childActor.hp,
+            childActor.maxHp,
+            childActor.eliteAffix
+          );
+        }
         childActor.state = 'seek';
       });
 
@@ -17784,6 +18835,11 @@ export class ArcaneWorldEngine {
     if (isKill) {
       enemy.state = 'ko';
       enemy.koTimer = 0.42;
+      this.killedEnemyIds.add(enemy.id);
+      if (splitTriggered) {
+        this.enemySyncAccum = 1.0;
+      }
+      this.callbacks.onCoopProgressMutated?.();
       if (enemy.eliteFxPivot) {
         enemy.eliteFxPivot.visible = false;
       }
@@ -17881,7 +18937,8 @@ export class ArcaneWorldEngine {
       }
       if (enemy.isElite) {
         // Guaranteed Elite Reward: 35% stage-appropriate wearable artifact OR 65% rare/trophy upgrade reagent
-        const stageForPool = (this.labyrinthStage === 0 ? 1 : this.labyrinthStage) as LabyrinthStageId;
+        const effStage = this.getEffectiveStage();
+        const stageForPool = (effStage === 0 ? 1 : effStage) as LabyrinthStageId;
         const stageChests = getLabyrinthChests(stageForPool);
         const stageArtifacts: ArtifactId[] = [];
         for (const ch of stageChests) {
@@ -17916,8 +18973,8 @@ export class ArcaneWorldEngine {
       // 10-step XP gradation across Maps 1..5 (Difficulty 1) and Maps 6..10 (Difficulty 2 / Diablo)!
       const xpReward = evaluateEnemyKillXp(
         enemy.archetype,
-        this.labyrinthStage,
-        this.difficultyTier
+        this.getEffectiveStage(),
+        this.getEffectiveDifficulty()
       );
       this.callbacks.onXpGain(xpReward);
       if (this.activeTamedPet) {
@@ -17951,7 +19008,7 @@ export class ArcaneWorldEngine {
         enemy.archetype === 'cave_bear' ||
         enemy.archetype === 'skeleton_archer' ||
         enemy.archetype === 'skeleton_hammer_shield' ||
-        this.labyrinthStage === 5
+        this.getEffectiveStage() === 5
       ) {
         if (!isBoss) {
           this.callbacks.onQuestEvent('defeat_stage5_mob', 1);
@@ -17962,21 +19019,34 @@ export class ArcaneWorldEngine {
       }
       if (isBoss && !splitTriggered) {
         this.callbacks.onQuestEvent('kill_boss', 1);
-        if (enemy.archetype === 'boss_mage_1' || this.labyrinthStage === 1) {
+        if (enemy.archetype === 'boss_mage_1' || (this.mapMode === 'labyrinth' && this.labyrinthStage === 1)) {
           this.callbacks.onQuestEvent('defeat_boss_1', 1);
-        } else if (enemy.archetype === 'boss_mage_2' || this.labyrinthStage === 2) {
+        } else if (enemy.archetype === 'boss_mage_2' || (this.mapMode === 'labyrinth' && this.labyrinthStage === 2)) {
           this.callbacks.onQuestEvent('defeat_boss_2', 1);
-        } else if (enemy.archetype === 'boss_mage_3' || this.labyrinthStage === 3) {
+        } else if (enemy.archetype === 'boss_mage_3' || (this.mapMode === 'labyrinth' && this.labyrinthStage === 3)) {
           this.callbacks.onQuestEvent('defeat_boss_3', 1);
-        } else if (enemy.archetype === 'boss_elemental_4' || this.labyrinthStage === 4) {
+        } else if (enemy.archetype === 'boss_elemental_4' || (this.mapMode === 'labyrinth' && this.labyrinthStage === 4)) {
           this.callbacks.onQuestEvent('defeat_boss_4', 1);
+        }
+        if (
+          this.mapMode === 'arena' &&
+          this.arenaBossChestDroppedForWave !== this.wave &&
+          (enemy.archetype === 'boss_mage_1' ||
+            enemy.archetype === 'boss_mage_2' ||
+            enemy.archetype === 'boss_mage_3' ||
+            enemy.archetype === 'boss_elemental_4')
+        ) {
+          this.spawnArenaBossChest(enemy.position.x, enemy.position.z);
         }
         if (
           isStage5WormBossArchetype(enemy.archetype) &&
           isStageBossDefeated(this.enemies, 5)
         ) {
           this.callbacks.onQuestEvent('defeat_boss_5', 1);
-          if (this.difficultyTier >= 1) {
+          if (this.mapMode === 'arena' && this.arenaBossChestDroppedForWave !== this.wave) {
+            this.spawnArenaBossChest(enemy.position.x, enemy.position.z);
+          }
+          if (this.getEffectiveDifficulty() >= 1) {
             this.callbacks.onWormBossDefeated?.();
           }
         }
@@ -18643,6 +19713,32 @@ export class ArcaneWorldEngine {
                 : '⚔️ Этап 4/4: Настоящий бой! Теперь враги могут бить тебя — укрывайся за стеной, уворачивайся и атакуй!',
             }
           : null,
+      arenaState:
+        this.mapMode === 'arena'
+          ? (() => {
+              const targetSpec = getArenaWaveSpec(
+                this.arenaPhase === 'combat' ? Math.max(1, this.wave) : this.arenaNextWave
+              );
+              const targetDiff = resolveArenaEffectiveDifficulty(
+                this.difficultyTier,
+                targetSpec.baseDifficulty
+              );
+              return {
+                phase: this.arenaPhase,
+                currentWave: this.wave,
+                nextWave: this.arenaNextWave,
+                intermissionSec: Math.ceil(this.arenaIntermissionTimer),
+                effectiveStage:
+                  this.arenaPhase === 'combat'
+                    ? this.arenaEffectiveStage
+                    : targetSpec.effectiveStage,
+                effectiveDifficulty:
+                  this.arenaPhase === 'combat' ? this.arenaEffectiveDifficulty : targetDiff,
+                nextWaveIsBoss: targetSpec.isBossWave,
+                nextWaveTitle: targetSpec.title,
+              };
+            })()
+          : null,
       lastCastBanner:
         this.lastCastBanner && performance.now() - this.lastCastBanner.timestamp < 2400
           ? this.lastCastBanner
@@ -18749,20 +19845,26 @@ export class ArcaneWorldEngine {
         this.enemySyncAccum >= 0.28 &&
         this.mapMode === 'labyrinth' &&
         this.labyrinthMultiplayerMode === 'shared' &&
+        this.isMultiplayerHost &&
         this.remoteMeshes.size > 0 &&
         this.callbacks.onMultiplayerEnemySync
       ) {
         this.enemySyncAccum = 0;
         const activeEnemies = this.enemies
-          .filter((e) => e.state !== 'idle' || e.hp < e.maxHp)
+          .filter((e) => e.state !== 'idle' || e.hp < e.maxHp || e.isElite || e.archetype.startsWith('boss_'))
           .map((e) => ({
             id: e.id,
+            archetype: e.archetype,
+            eliteAffix: e.eliteAffix,
+            baseMaxHp: e.baseMaxHp,
             hp: Math.max(0, Math.round(e.hp)),
             maxHp: e.maxHp,
             x: Number(e.position.x.toFixed(2)),
             y: Number(e.position.y.toFixed(2)),
             z: Number(e.position.z.toFixed(2)),
             state: e.state,
+            killed: e.state === 'ko' || e.hp <= 0,
+            hasSplitWorm: Boolean(e.hasSplitWorm),
           }));
         if (activeEnemies.length > 0) {
           this.callbacks.onMultiplayerEnemySync({
@@ -18783,6 +19885,9 @@ export class ArcaneWorldEngine {
   };
 
   private onKeyDown = (e: KeyboardEvent) => {
+    if (this.isCoopLiveOverlayOpen) {
+      return;
+    }
     if (
       document.activeElement &&
       (document.activeElement.tagName === 'INPUT' ||

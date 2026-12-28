@@ -103,6 +103,7 @@ import {
   projectRadarPoint,
   RADAR_CANVAS_SIZE,
   RADAR_PX_PER_METER,
+  ARENA_TOTAL_PROGRESSION_WAVES,
 } from './game/spells';
 import { audioEngine, VoiceSpellRecognizer } from './game/audio';
 import {
@@ -129,6 +130,15 @@ import {
   setActiveCharacterIdInStorage,
   type MqttRoomController,
 } from './game/mqttRoom';
+import {
+  clearCoopWorldSnapshotForRoom,
+  loadCoopWorldSnapshotForRoom,
+  loadLatestCoopWorldSnapshot,
+  saveCoopWorldSnapshotToStorage,
+  shouldPauseSimulationOnOverlay,
+  summarizeCoopSave,
+  type CoopWorldSnapshot,
+} from './game/coopSync';
 
 const GAMEPLAY_YOUTUBE_URL = 'https://www.youtube.com/';
 const GAMEPLAY_YOUTUBE_THUMB_URL = '';
@@ -710,6 +720,12 @@ export default function App() {
   // Multi-Character & Diablo Difficulty State
   const [accountModalOpen, setAccountModalOpen] = useState(false);
   const [coopModalOpen, setCoopModalOpen] = useState(false);
+  const [isRoomHost, setIsRoomHost] = useState(true);
+  const [savedCoopSnapshot, setSavedCoopSnapshot] = useState<CoopWorldSnapshot | null>(() =>
+    loadLatestCoopWorldSnapshot()
+  );
+  const lastCoopSaveAtRef = useRef(0);
+  const pendingResumeBroadcastRef = useRef(false);
   const [newCharNameInput, setNewCharNameInput] = useState('');
   const [characters, setCharacters] = useState<CharacterProfileData[]>(
     () => initialSessionRef.current!.characters
@@ -785,6 +801,7 @@ export default function App() {
     downedState: null,
     reviveProgress: null,
     spellCooldowns: INITIAL_COOLDOWNS,
+    arenaState: null,
     lastCastBanner: null,
     radar: null,
   });
@@ -888,6 +905,8 @@ export default function App() {
     equippedArtifacts,
     selfPlayerId,
     pvpPlayerName,
+    pvpRoom,
+    isRoomHost,
     controlScheme,
     keybinds,
     altAimOpts,
@@ -914,6 +933,8 @@ export default function App() {
       equippedArtifacts,
       selfPlayerId,
       pvpPlayerName,
+      pvpRoom,
+      isRoomHost,
       controlScheme,
       keybinds,
       altAimOpts,
@@ -939,6 +960,8 @@ export default function App() {
     equippedArtifacts,
     selfPlayerId,
     pvpPlayerName,
+    pvpRoom,
+    isRoomHost,
     controlScheme,
     keybinds,
     altAimOpts,
@@ -1821,9 +1844,92 @@ export default function App() {
     [recordQuestEvents, showToast]
   );
 
+  const persistHostCoopSnapshot = useCallback((force = false) => {
+    const world = worldRef.current;
+    const roomCode = parseTwoDigitRoomCode(stateRef.current.pvpRoom);
+    if (!world || !roomCode) return;
+    if (
+      world.mapMode !== 'labyrinth' ||
+      world.labyrinthMultiplayerMode !== 'shared' ||
+      !stateRef.current.isRoomHost
+    ) {
+      return;
+    }
+    if (stateRef.current.gameState === 'title' || stateRef.current.gameState === 'gameover') {
+      return;
+    }
+    const now = Date.now();
+    if (!force && now - lastCoopSaveAtRef.current < 2500) return;
+    lastCoopSaveAtRef.current = now;
+    const snap = world.exportCoopWorldSnapshot({
+      roomCode,
+      hostProfileId: stateRef.current.activeCharacterId,
+      hostName: stateRef.current.pvpPlayerName,
+    });
+    if (saveCoopWorldSnapshotToStorage(snap)) {
+      setSavedCoopSnapshot(snap);
+    }
+  }, []);
+
+  // Periodic Host Co-op Auto-Save (every 10s + on browser reload/close)
+  useEffect(() => {
+    if (!pvpRoom || !isRoomHost || labyrinthMultiplayerMode !== 'shared') return;
+    const interval = window.setInterval(() => {
+      persistHostCoopSnapshot(false);
+    }, 10000);
+    const onBeforeUnload = () => {
+      persistHostCoopSnapshot(true);
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => {
+      window.clearInterval(interval);
+      window.removeEventListener('beforeunload', onBeforeUnload);
+    };
+  }, [pvpRoom, isRoomHost, labyrinthMultiplayerMode, persistHostCoopSnapshot]);
+
+  // Refresh displayed saved co-op run whenever the Co-op modal opens or room code changes
+  useEffect(() => {
+    if (!coopModalOpen) return;
+    const targetCode = parseTwoDigitRoomCode(roomInputCode) || parseTwoDigitRoomCode(pvpRoom);
+    if (targetCode) {
+      const forRoom = loadCoopWorldSnapshotForRoom(targetCode);
+      setSavedCoopSnapshot(forRoom ?? loadLatestCoopWorldSnapshot());
+    } else {
+      setSavedCoopSnapshot(loadLatestCoopWorldSnapshot());
+    }
+  }, [coopModalOpen, roomInputCode, pvpRoom]);
+
+  const enterOverlaySimulationState = useCallback(() => {
+    const shouldPause = shouldPauseSimulationOnOverlay({
+      isCoopRoomActive: Boolean(stateRef.current.pvpRoom),
+      labyrinthMultiplayerMode: stateRef.current.labyrinthMultiplayerMode,
+    });
+    if (shouldPause) {
+      worldRef.current?.setMode('paused');
+    } else {
+      // Co-op mode: NEVER pause simulation — mobs, healing, timers keep running!
+      worldRef.current?.setCoopLiveOverlayOpen(true);
+    }
+  }, []);
+
+  const exitOverlaySimulationState = useCallback(() => {
+    const shouldPause = shouldPauseSimulationOnOverlay({
+      isCoopRoomActive: Boolean(stateRef.current.pvpRoom),
+      labyrinthMultiplayerMode: stateRef.current.labyrinthMultiplayerMode,
+    });
+    if (shouldPause) {
+      worldRef.current?.setMode('playing');
+    } else {
+      worldRef.current?.setCoopLiveOverlayOpen(false);
+      if (stateRef.current.gameState === 'playing' || stateRef.current.gameState === 'paused') {
+        worldRef.current?.setMode('playing');
+      }
+    }
+  }, []);
+
   // Connect to MQTT over WebSockets Room for cross-device Multiplayer Co-op & PvP Duels
   const connectMultiplayerRoom = useCallback(
-    (roomCode: string, wizardName: string) => {
+    (roomCode: string, wizardName: string, isRoomCreator = false) => {
       if (typeof window === 'undefined') return;
       const parsedCode = parseTwoDigitRoomCode(roomCode);
       if (!parsedCode) {
@@ -1837,6 +1943,8 @@ export default function App() {
       }
 
       setPvpRoom(parsedCode);
+      setIsRoomHost(isRoomCreator);
+      worldRef.current?.setMultiplayerHost(isRoomCreator);
       setRemotePlayers([]);
       setPvpConnected(false);
 
@@ -1849,8 +1957,70 @@ export default function App() {
         staffId: stateRef.current.equippedStaffId,
         labyrinthMode: stateRef.current.labyrinthMultiplayerMode,
         stage: worldRef.current?.labyrinthStage || 1,
+        isRoomCreator,
+        getAuthoritativeWorldSnapshot: () => {
+          const world = worldRef.current;
+          if (!world || world.mapMode !== 'labyrinth') return null;
+          return world.exportCoopWorldSnapshot({
+            roomCode: parsedCode,
+            hostProfileId: stateRef.current.activeCharacterId,
+            hostName: stateRef.current.pvpPlayerName,
+          });
+        },
+        onAuthoritativeWorldSnapshot: (snapshot, _senderId, spawnAtCampfire) => {
+          const world = worldRef.current;
+          if (!world) return;
+          const alreadyPlayingSameStage =
+            stateRef.current.gameState === 'playing' &&
+            world.mapMode === snapshot.mapMode &&
+            world.labyrinthStage === snapshot.labyrinthStage;
+
+          setLabyrinthMultiplayerMode(snapshot.labyrinthMultiplayerMode);
+          setSelectedDifficulty(snapshot.difficultyTier);
+          setMapMode(snapshot.mapMode);
+          setCoopModalOpen(false);
+          setGrimoireOpen(false);
+          setAccountModalOpen(false);
+          setEndStats(null);
+          document.body.dataset.state = 'playing';
+          setGameState('playing');
+
+          const res = world.importCoopWorldSnapshot(snapshot, {
+            spawnAtCampfireIfPresent: spawnAtCampfire && !alreadyPlayingSameStage,
+            preserveLocalPositionIfSameStage: alreadyPlayingSameStage,
+          });
+          world.setMode('playing');
+          world.applyEquippedGear(
+            buildEquippedGearMap(
+              stateRef.current.equippedStaffId,
+              stateRef.current.equippedArtifacts
+            ),
+            { refillVitals: !alreadyPlayingSameStage }
+          );
+
+          if (!alreadyPlayingSameStage) {
+            showToast(
+              res.spawnedAtCampfire
+                ? `🔥 Мир синхронизирован с хостом (Этап ${snapshot.labyrinthStage}) — вы появились у костра!`
+                : `🤝 Мир синхронизирован с хостом (Этап ${snapshot.labyrinthStage})!`
+            );
+          }
+        },
+        resolveAuthoritativeEnemyHit: (hitPayload) => {
+          return worldRef.current?.applyAuthoritativeHitFromClient(hitPayload) ?? null;
+        },
+        onHostChanged: (nextIsHost) => {
+          setIsRoomHost(nextIsHost);
+          worldRef.current?.setMultiplayerHost(nextIsHost);
+        },
         onConnectedChange: (connected) => {
           setPvpConnected(connected);
+          if (connected && pendingResumeBroadcastRef.current) {
+            pendingResumeBroadcastRef.current = false;
+            window.setTimeout(() => {
+              roomSessionRef.current?.broadcastWorldSnapshot(true);
+            }, 350);
+          }
         },
         onConnectionError: (msg) => {
           showToast(msg);
@@ -1869,11 +2039,12 @@ export default function App() {
           setLabyrinthMultiplayerMode('shared');
           worldRef.current?.setLabyrinthMultiplayerMode('shared');
           document.body.dataset.state = 'playing';
+          setCoopModalOpen(false);
           setGrimoireOpen(false);
           setAccountModalOpen(false);
           setEndStats(null);
           setGameState('playing');
-          worldRef.current?.resetRun('labyrinth', data.labyrinthStage);
+          worldRef.current?.resetRun('labyrinth', data.labyrinthStage, false);
           worldRef.current?.applyEquippedGear(
             buildEquippedGearMap(
               stateRef.current.equippedStaffId,
@@ -1881,6 +2052,10 @@ export default function App() {
             ),
             { refillVitals: true }
           );
+          // Immediately request Host's authoritative world snapshot so elites match 100% from second 0!
+          window.setTimeout(() => {
+            roomSessionRef.current?.requestWorldSnapshot();
+          }, 250);
           showToast(
             `🤝 Совместная игра в комнате «${data.room}» началась (Этап ${data.labyrinthStage})!`
           );
@@ -1889,7 +2064,13 @@ export default function App() {
           document.body.dataset.state = 'playing';
           setEndStats(null);
           setGameState('playing');
-          worldRef.current?.resetRun('labyrinth', resetStage);
+          worldRef.current?.resetRun('labyrinth', resetStage, false);
+          if (roomSessionRef.current?.isHost()) {
+            window.setTimeout(() => {
+              roomSessionRef.current?.broadcastWorldSnapshot(false);
+              persistHostCoopSnapshot(true);
+            }, 150);
+          }
           showToast('💀 Все маги в комнате погибли — враги этапа восстановились!');
         },
         onPlayerDowned: (playerId) => {
@@ -1919,16 +2100,16 @@ export default function App() {
           }
         },
         onEnemyDamaged: (data) => {
-          if (
-            data.attackerId !== stateRef.current.selfPlayerId &&
-            stateRef.current.labyrinthMultiplayerMode === 'shared'
-          ) {
+          if (stateRef.current.labyrinthMultiplayerMode === 'shared') {
             worldRef.current?.applyRemoteEnemyDamage({
               enemyId: data.enemyId,
               stage: data.stage || worldRef.current?.labyrinthStage || 1,
               damage: data.damage,
               hp: data.hp,
               maxHp: data.maxHp,
+              baseMaxHp: data.baseMaxHp,
+              eliteAffix: data.eliteAffix,
+              archetype: data.archetype,
               spellId: data.spellId,
               freezeSec: data.freezeSec,
               stunSec: data.stunSec,
@@ -1994,6 +2175,16 @@ export default function App() {
             ) {
               if (worldRef.current.labyrinthStage < data.stage) {
                 worldRef.current.loadMapMode('labyrinth', data.stage, true);
+                if (roomSessionRef.current?.isHost()) {
+                  window.setTimeout(() => {
+                    roomSessionRef.current?.broadcastWorldSnapshot(false);
+                    persistHostCoopSnapshot(true);
+                  }, 150);
+                } else {
+                  window.setTimeout(() => {
+                    roomSessionRef.current?.requestWorldSnapshot();
+                  }, 250);
+                }
                 showToast(`Союзник открыл портал: Этап ${data.stage}/5!`);
               }
             }
@@ -2055,7 +2246,58 @@ export default function App() {
 
       roomSessionRef.current = controller;
     },
-    [showToast]
+    [showToast, persistHostCoopSnapshot]
+  );
+
+  const handleResumeSavedCoopRun = useCallback(
+    (snapshot: CoopWorldSnapshot) => {
+      const world = worldRef.current;
+      if (!world) return;
+      if (document.activeElement instanceof HTMLElement) {
+        document.activeElement.blur();
+      }
+      setCoopModalOpen(false);
+      setGrimoireOpen(false);
+      setAccountModalOpen(false);
+      setEndStats(null);
+      setHudHideStep(0);
+      setLabyrinthMultiplayerMode(snapshot.labyrinthMultiplayerMode);
+      setSelectedDifficulty(snapshot.difficultyTier);
+      setMapMode(snapshot.mapMode);
+      setShowControlsHelp(snapshot.mapMode === 'labyrinth' && snapshot.labyrinthStage !== 0);
+      document.body.dataset.state = 'playing';
+      setGameState('playing');
+
+      // Restore Host's saved world state & spawn at campfire (or level start if no campfire)
+      const { spawnedAtCampfire } = world.importCoopWorldSnapshot(snapshot, {
+        spawnAtCampfireIfPresent: true,
+      });
+      world.setMultiplayerHost(true);
+      world.setMode('playing');
+      world.applyEquippedGear(
+        buildEquippedGearMap(
+          stateRef.current.equippedStaffId,
+          stateRef.current.equippedArtifacts
+        ),
+        { refillVitals: true }
+      );
+
+      // Ensure we are connected as authoritative Host of this room and broadcast the restored world!
+      if (!roomSessionRef.current || roomSessionRef.current.roomCode !== snapshot.roomCode) {
+        pendingResumeBroadcastRef.current = true;
+        connectMultiplayerRoom(snapshot.roomCode, stateRef.current.pvpPlayerName, true);
+      } else {
+        roomSessionRef.current.setAsHost(true);
+        roomSessionRef.current.broadcastWorldSnapshot(true);
+      }
+      persistHostCoopSnapshot(true);
+      showToast(
+        spawnedAtCampfire
+          ? `🔥 Продолжено с того же места (Комната ${snapshot.roomCode} · Этап ${snapshot.labyrinthStage} · у костра)!`
+          : `▶ Продолжено с того же места (Комната ${snapshot.roomCode} · Этап ${snapshot.labyrinthStage} · от входа)!`
+      );
+    },
+    [connectMultiplayerRoom, persistHostCoopSnapshot, showToast]
   );
 
   // Mount Three.js World Engine once
@@ -2089,7 +2331,7 @@ export default function App() {
       onOpenCampfireCraft: () => {
         setGrimoireTab('inventory');
         setGrimoireOpen(true);
-        engine.setMode('paused');
+        enterOverlaySimulationState();
         engine.pushHudSnapshot();
       },
       onStageUnlocked: (nextStage) => {
@@ -2247,6 +2489,12 @@ export default function App() {
       },
       onMultiplayerStageAdvance: (payload) => {
         roomSessionRef.current?.sendStageAdvance(payload);
+        if (!payload.victory && roomSessionRef.current?.isHost()) {
+          window.setTimeout(() => {
+            roomSessionRef.current?.broadcastWorldSnapshot(false);
+            persistHostCoopSnapshot(true);
+          }, 150);
+        }
       },
       onPlayerEnemyHit: () => {
         setHitMarkerActive(true);
@@ -2260,6 +2508,9 @@ export default function App() {
       },
       onMultiplayerWorldEvent: (payload) => {
         roomSessionRef.current?.sendWorldEvent(payload);
+      },
+      onCoopProgressMutated: () => {
+        persistHostCoopSnapshot(false);
       },
       getReagentInventory: () => stateRef.current.reagentInventory,
       onConsumeReagent: (reagentId, amount) => {
@@ -2558,7 +2809,9 @@ export default function App() {
       setShowControlsHelp(targetMode === 'labyrinth' && initialStage !== 0);
       setGameState('playing');
       if (worldRef.current) {
-        worldRef.current.resetRun(targetMode, initialStage);
+        // Avoid double-emitting stage_advance when starting a room via sendStartGame
+        const emitReset = !(targetMode === 'labyrinth' && Boolean(roomSessionRef.current));
+        worldRef.current.resetRun(targetMode, initialStage, emitReset);
         worldRef.current.applyEquippedGear(
           buildEquippedGearMap(
             stateRef.current.equippedStaffId,
@@ -2566,9 +2819,20 @@ export default function App() {
           ),
           { refillVitals: true }
         );
+        if (
+          targetMode === 'labyrinth' &&
+          stateRef.current.pvpRoom &&
+          (customLabyrinthMpMode ?? stateRef.current.labyrinthMultiplayerMode) === 'shared' &&
+          roomSessionRef.current?.isHost()
+        ) {
+          window.setTimeout(() => {
+            roomSessionRef.current?.broadcastWorldSnapshot(false);
+            persistHostCoopSnapshot(true);
+          }, 120);
+        }
       }
     },
-    [lockEscapeKeyForFullscreen]
+    [lockEscapeKeyForFullscreen, persistHostCoopSnapshot]
   );
 
   const handleRespawnCheckpoint = useCallback(() => {
@@ -2660,16 +2924,16 @@ export default function App() {
     setPauseSubmenu('main');
     setGameState((prev) => {
       if (prev === 'playing') {
-        worldRef.current?.setMode('paused');
+        enterOverlaySimulationState();
         return 'paused';
       }
       if (prev === 'paused') {
-        worldRef.current?.setMode('playing');
+        exitOverlaySimulationState();
         return 'playing';
       }
       return prev;
     });
-  }, []);
+  }, [enterOverlaySimulationState, exitOverlaySimulationState]);
 
   // Push-To-Talk Microphone Handler ([R] key or HUD button)
   const handlePushToTalkTrigger = useCallback(
@@ -2895,7 +3159,7 @@ export default function App() {
         }
         if (grimoireOpen) {
           setGrimoireOpen(false);
-          worldRef.current?.setMode('playing');
+          exitOverlaySimulationState();
           return;
         }
         handleTogglePause();
@@ -2918,6 +3182,19 @@ export default function App() {
       ) {
         e.preventDefault();
         handleStartGameWithMode('labyrinth', labyrinthMultiplayerMode, selectedStartStage);
+        return;
+      }
+
+      if (
+        gameState === 'playing' &&
+        !grimoireOpen &&
+        !accountModalOpen &&
+        mapMode === 'arena' &&
+        e.code === 'Enter' &&
+        (hud.arenaState?.phase === 'waiting_start' || hud.arenaState?.phase === 'intermission')
+      ) {
+        e.preventDefault();
+        worldRef.current?.startNextArenaWave();
         return;
       }
 
@@ -3016,11 +3293,11 @@ export default function App() {
           setShowControlsHelp(false);
           if (grimoireOpen && grimoireTab === 'inventory') {
             setGrimoireOpen(false);
-            worldRef.current?.setMode('playing');
+            exitOverlaySimulationState();
           } else {
             setGrimoireTab('inventory');
             setGrimoireOpen(true);
-            worldRef.current?.setMode('paused');
+            enterOverlaySimulationState();
             worldRef.current?.pushHudSnapshot();
           }
           return;
@@ -3031,11 +3308,11 @@ export default function App() {
           setShowControlsHelp(false);
           if (grimoireOpen && grimoireTab === 'spells') {
             setGrimoireOpen(false);
-            worldRef.current?.setMode('playing');
+            exitOverlaySimulationState();
           } else {
             setGrimoireTab('spells');
             setGrimoireOpen(true);
-            worldRef.current?.setMode('paused');
+            enterOverlaySimulationState();
             worldRef.current?.pushHudSnapshot();
           }
           return;
@@ -3046,11 +3323,11 @@ export default function App() {
           setShowControlsHelp(false);
           if (grimoireOpen && grimoireTab === 'quests') {
             setGrimoireOpen(false);
-            worldRef.current?.setMode('playing');
+            exitOverlaySimulationState();
           } else {
             setGrimoireTab('quests');
             setGrimoireOpen(true);
-            worldRef.current?.setMode('paused');
+            enterOverlaySimulationState();
             worldRef.current?.pushHudSnapshot();
           }
           return;
@@ -5315,11 +5592,74 @@ export default function App() {
             </div>
           )}
 
+          {/* TOP-CENTER ARENA WAVE CONTROLLER BAR */}
+          {hudHideStep < 2 && hud.arenaState && (
+            <div
+              data-testid="hud-arena-wave-bar"
+              className="fixed top-3 left-[41%] -translate-x-1/2 z-20 flex items-center gap-2.5 px-3 py-1.5 rounded-xl border border-[#f59e0b]/70 shadow-xl pointer-events-auto"
+              style={{ backgroundColor: 'rgba(14, 12, 22, 0.92)' }}
+            >
+              {hud.arenaState.phase === 'waiting_start' && (
+                <>
+                  <div className="flex flex-col">
+                    <span className="text-[11px] font-extrabold text-[#fde047] tracking-wide">
+                      🏟️ АРЕНА · 20 ВОЛН (ЭТАПЫ 1–5 + КОШМАР)
+                    </span>
+                    <span className="text-[10px] text-[#cbd5e1]">
+                      Поставьте костёр / кровать или сразу начните бой
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    data-testid="btn-start-arena-wave"
+                    onClick={() => worldRef.current?.startNextArenaWave()}
+                    className="px-2.5 py-1 rounded-lg bg-gradient-to-r from-[#f59e0b] to-[#ea580c] hover:from-[#fbbf24] hover:to-[#f97316] text-[11px] font-extrabold text-black shadow cursor-pointer shrink-0"
+                  >
+                    ⚔️ Начать Волну 1 [Enter]
+                  </button>
+                </>
+              )}
+              {hud.arenaState.phase === 'intermission' && (
+                <>
+                  <div className="flex flex-col">
+                    <span className="text-[11px] font-extrabold text-[#4ade80]">
+                      ⏳ Передышка: {hud.arenaState.intermissionSec}с · След. Волна{' '}
+                      {hud.arenaState.nextWave}: {hud.arenaState.nextWaveTitle}
+                      {hud.arenaState.effectiveDifficulty === 2 ? ' 🔥' : ''}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    data-testid="btn-start-arena-wave"
+                    onClick={() => worldRef.current?.startNextArenaWave()}
+                    className="px-2.5 py-1 rounded-lg bg-gradient-to-r from-[#22c55e] to-[#16a34a] hover:from-[#4ade80] hover:to-[#22c55e] text-[11px] font-extrabold text-black shadow cursor-pointer shrink-0"
+                  >
+                    ⚔️ Вызвать сейчас [Enter]
+                  </button>
+                </>
+              )}
+              {hud.arenaState.phase === 'combat' && (
+                <div className="flex items-center gap-2 text-[11px] font-bold font-mono-num">
+                  <span className="text-[#fde047]">
+                    ⚔️ Волна {hud.arenaState.currentWave}/{ARENA_TOTAL_PROGRESSION_WAVES}
+                  </span>
+                  <span className="text-[#cbd5e1]">· {hud.arenaState.nextWaveTitle}</span>
+                  {hud.arenaState.effectiveDifficulty === 2 && (
+                    <span className="px-1.5 py-0.5 rounded bg-[#7f1d1d] text-[#fecaca] text-[10px] font-extrabold">
+                      🔥 КОШМАР
+                    </span>
+                  )}
+                  <span className="text-[#94a3b8]">· Врагов: {hud.enemiesAlive}</span>
+                </div>
+              )}
+            </div>
+          )}
+
           {/* TOP-CENTER BOSS HP BAR (Stage Bosses 1..4 & Stage 5 Splitting Worm Boss Phases 1/2/3) */}
           {hudHideStep < 2 && hud.bossInfo && (
             <div
               data-testid="hud-boss-bar"
-              className="fixed top-4 left-[41%] -translate-x-1/2 z-20 w-[280px] sm:w-[330px] p-2 rounded-xl border-2 border-[#ef4444] shadow-2xl pointer-events-none"
+              className={`fixed ${hud.arenaState ? 'top-14' : 'top-4'} left-[41%] -translate-x-1/2 z-20 w-[280px] sm:w-[330px] p-2 rounded-xl border-2 border-[#ef4444] shadow-2xl pointer-events-none`}
               style={{ backgroundColor: 'rgba(18, 10, 18, 0.92)' }}
             >
               <div className="flex items-center justify-between text-xs font-bold font-mono-num text-[#fecaca] mb-1">
@@ -5588,7 +5928,7 @@ export default function App() {
                   e.currentTarget.blur();
                   setGrimoireTab('inventory');
                   setGrimoireOpen(true);
-                  worldRef.current?.setMode('paused');
+                  enterOverlaySimulationState();
                   worldRef.current?.pushHudSnapshot();
                 }}
                 className="h-8 sm:h-9 px-2 sm:px-2.5 rounded-xl border border-[#38bdf8] bg-[#101c29] hover:bg-[#16283b] text-[#bae6fd] text-[11px] font-bold transition-colors cursor-pointer whitespace-nowrap shrink-0 flex items-center gap-1"
@@ -5955,7 +6295,7 @@ export default function App() {
                     setQuestCompletedBanner(null);
                     setGrimoireTab('quests');
                     setGrimoireOpen(true);
-                    worldRef.current?.setMode('paused');
+                    enterOverlaySimulationState();
                     worldRef.current?.pushHudSnapshot();
                   }}
                 >
@@ -6500,7 +6840,7 @@ export default function App() {
           onClose={() => {
             setGrimoireOpen(false);
             if (gameState === 'playing') {
-              worldRef.current?.setMode('playing');
+              exitOverlaySimulationState();
             }
           }}
           playerLevel={playerLevel}
@@ -6598,7 +6938,12 @@ export default function App() {
           >
             <h2 className="font-display text-xl font-bold text-[#fde047] pb-1">
               {pauseSubmenu === 'main'
-                ? 'Настройки и Пауза'
+                ? !shouldPauseSimulationOnOverlay({
+                    isCoopRoomActive: Boolean(pvpRoom),
+                    labyrinthMultiplayerMode,
+                  })
+                  ? '⚙️ Меню (Кооп — без паузы)'
+                  : 'Настройки и Пауза'
                 : pauseSubmenu === 'sound'
                 ? '🔊 Звук'
                 : pauseSubmenu === 'graphics'
@@ -6607,6 +6952,19 @@ export default function App() {
                 ? '🎮 Управление'
                 : '🌐 Кооп и Режим'}
             </h2>
+
+            {pauseSubmenu === 'main' &&
+              !shouldPauseSimulationOnOverlay({
+                isCoopRoomActive: Boolean(pvpRoom),
+                labyrinthMultiplayerMode,
+              }) && (
+                <div
+                  data-testid="coop-nopause-notice"
+                  className="px-3 py-2 rounded-lg bg-[#271b0c] border border-[#f59e0b]/60 text-[11px] text-[#fde68a] leading-snug text-left"
+                >
+                  🌐 Кооператив: мир <span className="font-bold text-white">не ставится на паузу</span>! Чтобы передохнуть, телепортируйтесь к костру [F] или выйдите в меню — прогресс хоста сохраняется автоматически.
+                </div>
+              )}
 
             {pauseSubmenu === 'main' ? (
               <div className="flex flex-col gap-2">
@@ -6694,13 +7052,17 @@ export default function App() {
                   <button
                     type="button"
                     onClick={() => {
+                      persistHostCoopSnapshot(true);
                       setPauseSubmenu('main');
+                      worldRef.current?.setCoopLiveOverlayOpen(false);
                       worldRef.current?.setMode('title');
                       setGameState('title');
                     }}
                     className="py-2 text-xs font-semibold bg-[#181524] hover:bg-[#231e36] text-[#cbd5e1] rounded-lg transition-colors cursor-pointer"
                   >
-                    🏠 В меню
+                    {pvpRoom && isRoomHost && labyrinthMultiplayerMode === 'shared'
+                      ? '💾 Сохранить и выйти'
+                      : '🏠 В меню'}
                   </button>
                 </div>
               </div>
@@ -7490,9 +7852,12 @@ export default function App() {
             {pvpRoom && (
               <div
                 data-testid="title-room-status"
-                className="px-3.5 py-2.5 rounded-xl border border-[#22c55e]/60 bg-[#0d241b] flex items-center justify-between text-sm font-bold font-mono-num text-[#6ee7b7]"
+                className="px-3.5 py-2.5 rounded-xl border border-[#22c55e]/60 bg-[#0d241b] flex items-center justify-between gap-2 text-xs sm:text-sm font-bold font-mono-num text-[#6ee7b7]"
               >
                 <span>Код: {pvpRoom}</span>
+                <span className="text-[11px] px-2 py-0.5 rounded bg-[#143a29] text-[#a7f3d0]">
+                  {isRoomHost ? '👑 Хост' : '🤝 Союзник'}
+                </span>
                 <span>Игроков: {remotePlayers.length + 1}</span>
               </div>
             )}
@@ -7504,11 +7869,11 @@ export default function App() {
                 onClick={() => {
                   const code = generateTwoDigitRoomCode();
                   setPvpRoom(code);
-                  connectMultiplayerRoom(code, pvpPlayerName);
+                  connectMultiplayerRoom(code, pvpPlayerName, true);
                 }}
                 className="w-full py-2.5 px-4 rounded-xl bg-[#15803d] hover:bg-[#16a34a] text-white text-sm font-bold transition-colors cursor-pointer"
               >
-                Создать комнату
+                👑 Создать комнату (Вы — Хост)
               </button>
 
               <div className="flex items-center gap-2">
@@ -7535,7 +7900,7 @@ export default function App() {
                       return;
                     }
                     setPvpRoom(parsed);
-                    connectMultiplayerRoom(parsed, pvpPlayerName);
+                    connectMultiplayerRoom(parsed, pvpPlayerName, false);
                   }}
                   className="px-4 py-2 rounded-xl bg-[#1e293b] hover:bg-[#334155] border border-[#38bdf8] text-[#bae6fd] text-sm font-bold cursor-pointer shrink-0"
                 >
@@ -7561,7 +7926,7 @@ export default function App() {
                       : 'bg-[#141122] border-[#3b3154] text-[#94a3b8] hover:text-white'
                   }`}
                 >
-                  🤝 Общие враги
+                  🤝 Общий мир (100%)
                 </button>
                 <button
                   type="button"
@@ -7582,19 +7947,69 @@ export default function App() {
               </div>
             </div>
 
+            {savedCoopSnapshot &&
+              (() => {
+                const summary = summarizeCoopSave(savedCoopSnapshot);
+                return (
+                  <div
+                    data-testid="coop-saved-run-card"
+                    className="p-3 rounded-xl border border-[#22c55e]/60 bg-[#0d2219] space-y-2.5"
+                  >
+                    <div className="flex items-center justify-between gap-2 text-xs">
+                      <span className="font-bold text-[#86efac]">
+                        💾 Сохранение · Комната {summary.roomCode}
+                      </span>
+                      <span className="font-mono-num text-[#cbd5e1]">
+                        Этап {summary.stage}/5
+                      </span>
+                    </div>
+                    <div className="text-[11px] text-[#bbf7d0]/90 flex flex-wrap items-center justify-between gap-1">
+                      <span>Врагов осталось: {summary.aliveEnemiesCount}</span>
+                      <span>
+                        {summary.hasCampfire
+                          ? summary.hasLitCampfire
+                            ? '🔥 Точка входа: у костра'
+                            : '🪵 Точка входа: у костра'
+                          : '🚪 Точка входа: начало уровня'}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      data-testid="coop-resume-saved-btn"
+                      onClick={() => handleResumeSavedCoopRun(savedCoopSnapshot)}
+                      className="w-full py-2.5 px-4 rounded-xl border border-[#4ade80] bg-gradient-to-b from-[#166534] to-[#0f3d21] hover:from-[#15803d] hover:to-[#14532d] text-white text-xs sm:text-sm font-extrabold tracking-wide cursor-pointer"
+                    >
+                      ▶ Продолжить с того же места (Комната {summary.roomCode})
+                    </button>
+                  </div>
+                );
+              })()}
+
             <button
               type="button"
               data-testid="title-launch-room-btn"
               onClick={() => {
                 const launchStage: LabyrinthStageId =
                   selectedStartStage === 0 ? 1 : selectedStartStage;
-                roomSessionRef.current?.sendStartGame(launchStage);
+                const activeCode = parseTwoDigitRoomCode(pvpRoom) || parseTwoDigitRoomCode(roomInputCode);
+                if (activeCode) {
+                  clearCoopWorldSnapshotForRoom(activeCode);
+                  setSavedCoopSnapshot(null);
+                }
+                if (roomSessionRef.current) {
+                  roomSessionRef.current.setAsHost(true);
+                  setIsRoomHost(true);
+                  worldRef.current?.setMultiplayerHost(true);
+                  roomSessionRef.current.sendStartGame(launchStage);
+                }
                 setCoopModalOpen(false);
                 handleStartGameWithMode('labyrinth', labyrinthMultiplayerMode, launchStage);
               }}
               className="w-full py-3 px-4 rounded-xl border border-[#f3c65f] bg-gradient-to-b from-[#6e4c17] to-[#3a2508] hover:from-[#855c1d] hover:to-[#4c320d] text-[#fef08a] text-sm font-extrabold tracking-wide uppercase cursor-pointer"
             >
-              ▶ Запустить кооператив (Ур. {selectedStartStage === 0 ? 1 : selectedStartStage})
+              {savedCoopSnapshot
+                ? `🔄 С начала уровня (Ур. ${selectedStartStage === 0 ? 1 : selectedStartStage})`
+                : `▶ Запустить кооператив (Ур. ${selectedStartStage === 0 ? 1 : selectedStartStage})`}
             </button>
 
             <div className="pt-2 border-t border-[#2a233d]">

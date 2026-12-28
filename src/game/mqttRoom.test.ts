@@ -167,6 +167,24 @@ test('recordWorldEventHistory deletes wall_place_* on wall_dismantle and clears 
     z: 0,
   });
   assert.equal(history.has('prop_sync_crate_1'), false);
+
+  recordWorldEventHistory(history, 'e7', {
+    kind: 'critter_kill',
+    stage: 1,
+    targetId: 'critter_bird_0',
+    x: 2,
+    y: 1,
+    z: -3,
+  });
+  assert.equal(history.has('critter_kill_critter_bird_0'), true);
+
+  recordWorldEventHistory(history, 'e8', {
+    kind: 'critter_respawn',
+    stage: 1,
+    targetId: 'critter_bird_0',
+  });
+  assert.equal(history.has('critter_kill_critter_bird_0'), false);
+  assert.equal(history.has('critter_respawn_critter_bird_0'), false);
 });
 
 test('selectPrioritizedEnemiesForSync sorts damaged enemies first and caps at 40', () => {

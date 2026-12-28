@@ -8873,3 +8873,439 @@ export function formatEnemyDisplayName(
   return shieldGuardActive ? `${baseName} [🛡️ ЩИТ]` : baseName;
 }
 
+// ============================================================================
+// 22-WAVE (+ ENDLESS DIABLO+) ARENA PROGRESSION & ARENA BOSS CHEST LOOT SPECS
+// ============================================================================
+
+export const ARENA_INTERMISSION_SEC = 30.0;
+export const ARENA_TOTAL_PROGRESSION_WAVES = 22;
+
+export function getArenaSpikeTrapZone(): SpikeTrapZoneSpec {
+  return buildSpikeTrapZone('spike_arena_0', 2, 'Шипы Арены (4 ряда)', 11, -14, 10, 4, 'south');
+}
+
+export interface ArenaWaveSpec {
+  wave: number;
+  title: string;
+  effectiveStage: 1 | 2 | 3 | 4 | 5;
+  baseDifficulty: 1 | 2;
+  endlessCycle: number;
+  isBossWave: boolean;
+  eliteChance: number;
+  guaranteedElites: number;
+  enemies: string[];
+}
+
+const ARENA_WAVE_TEMPLATES: Record<number, Omit<ArenaWaveSpec, 'wave' | 'endlessCycle'>> = {
+  1: {
+    title: 'Этап 1 · Разминка',
+    effectiveStage: 1,
+    baseDifficulty: 1,
+    isBossWave: false,
+    eliteChance: 0,
+    guaranteedElites: 0,
+    enemies: ['rat_swarmer', 'rat_swarmer', 'sky_dive_gargoyle'],
+  },
+  2: {
+    title: 'Этап 1 · Разведка',
+    effectiveStage: 1,
+    baseDifficulty: 1,
+    isBossWave: false,
+    eliteChance: 0,
+    guaranteedElites: 0,
+    enemies: ['rat_swarmer', 'rat_swarmer', 'rat_swarmer', 'sky_dive_gargoyle', 'dark_kiter'],
+  },
+  3: {
+    title: 'Этап 1 · Натиск теней',
+    effectiveStage: 1,
+    baseDifficulty: 1,
+    isBossWave: false,
+    eliteChance: 0.14,
+    guaranteedElites: 0,
+    enemies: [
+      'rat_swarmer',
+      'rat_swarmer',
+      'rat_swarmer',
+      'sky_dive_gargoyle',
+      'sky_dive_gargoyle',
+      'dark_kiter',
+      'dark_kiter',
+    ],
+  },
+  4: {
+    title: 'БОСС 1 · Архимаг',
+    effectiveStage: 1,
+    baseDifficulty: 1,
+    isBossWave: true,
+    eliteChance: 0,
+    guaranteedElites: 0,
+    enemies: ['boss_mage_1', 'rat_swarmer', 'rat_swarmer', 'dark_kiter'],
+  },
+  5: {
+    title: 'Этап 2 · Ледяной натиск',
+    effectiveStage: 2,
+    baseDifficulty: 1,
+    isBossWave: false,
+    eliteChance: 0.16,
+    guaranteedElites: 0,
+    enemies: [
+      'frost_charger',
+      'frost_charger',
+      'storm_harpy_shooter',
+      'storm_harpy_shooter',
+      'sky_dive_gargoyle',
+      'dark_kiter',
+    ],
+  },
+  6: {
+    title: 'БОСС 2 · Магистр Тьмы',
+    effectiveStage: 2,
+    baseDifficulty: 1,
+    isBossWave: true,
+    eliteChance: 0.16,
+    guaranteedElites: 0,
+    enemies: ['boss_mage_2', 'boss_totem', 'boss_totem', 'frost_charger'],
+  },
+  7: {
+    title: 'Этап 3 · Дикая охота',
+    effectiveStage: 3,
+    baseDifficulty: 1,
+    isBossWave: false,
+    eliteChance: 0.18,
+    guaranteedElites: 1,
+    enemies: [
+      'wild_boar',
+      'wild_boar',
+      'frost_charger',
+      'dark_kiter',
+      'dark_kiter',
+      'storm_harpy_shooter',
+      'storm_harpy_shooter',
+    ],
+  },
+  8: {
+    title: 'БОСС 3 · Владыка Бурь',
+    effectiveStage: 3,
+    baseDifficulty: 1,
+    isBossWave: true,
+    eliteChance: 0.18,
+    guaranteedElites: 0,
+    enemies: ['boss_mage_3', 'boss_totem', 'boss_totem', 'wild_boar'],
+  },
+  9: {
+    title: 'Этап 4 · Ярость Стихий',
+    effectiveStage: 4,
+    baseDifficulty: 1,
+    isBossWave: false,
+    eliteChance: 0.2,
+    guaranteedElites: 1,
+    enemies: [
+      'fire_demon',
+      'fire_demon',
+      'water_monster',
+      'water_monster',
+      'stone_crusher',
+      'stone_crusher',
+      'wild_boar',
+    ],
+  },
+  10: {
+    title: 'БОСС 4 · Титан Стихий',
+    effectiveStage: 4,
+    baseDifficulty: 1,
+    isBossWave: true,
+    eliteChance: 0.2,
+    guaranteedElites: 0,
+    enemies: ['boss_elemental_4', 'boss_totem', 'boss_totem', 'fire_demon'],
+  },
+  11: {
+    title: 'Этап 5 · Стражи Катакомб',
+    effectiveStage: 5,
+    baseDifficulty: 1,
+    isBossWave: false,
+    eliteChance: 0.22,
+    guaranteedElites: 1,
+    enemies: [
+      'mud_monster',
+      'mud_monster',
+      'cave_bear',
+      'cave_bear',
+      'skeleton_archer',
+      'skeleton_archer',
+      'skeleton_hammer_shield',
+      'skeleton_hammer_shield',
+    ],
+  },
+  12: {
+    title: 'БОСС 5 · Древний Червь',
+    effectiveStage: 5,
+    baseDifficulty: 1,
+    isBossWave: true,
+    eliteChance: 0.22,
+    guaranteedElites: 0,
+    enemies: ['boss_worm_5_p1', 'skeleton_archer'],
+  },
+  13: {
+    title: 'Кошмар II · Этап 1',
+    effectiveStage: 1,
+    baseDifficulty: 2,
+    isBossWave: false,
+    eliteChance: 0.25,
+    guaranteedElites: 1,
+    enemies: [
+      'rat_swarmer',
+      'rat_swarmer',
+      'dark_kiter',
+      'dark_kiter',
+      'sky_dive_gargoyle',
+      'sky_dive_gargoyle',
+      'frost_charger',
+      'frost_charger',
+    ],
+  },
+  14: {
+    title: 'Кошмар II · БОСС 1',
+    effectiveStage: 1,
+    baseDifficulty: 2,
+    isBossWave: true,
+    eliteChance: 0.25,
+    guaranteedElites: 0,
+    enemies: ['boss_mage_1', 'frost_charger', 'frost_charger', 'storm_harpy_shooter'],
+  },
+  15: {
+    title: 'Кошмар II · Этап 2',
+    effectiveStage: 2,
+    baseDifficulty: 2,
+    isBossWave: false,
+    eliteChance: 0.27,
+    guaranteedElites: 1,
+    enemies: [
+      'frost_charger',
+      'frost_charger',
+      'storm_harpy_shooter',
+      'storm_harpy_shooter',
+      'wild_boar',
+      'wild_boar',
+      'dark_kiter',
+      'dark_kiter',
+    ],
+  },
+  16: {
+    title: 'Кошмар II · БОСС 2',
+    effectiveStage: 2,
+    baseDifficulty: 2,
+    isBossWave: true,
+    eliteChance: 0.27,
+    guaranteedElites: 0,
+    enemies: ['boss_mage_2', 'boss_totem', 'boss_totem', 'wild_boar', 'wild_boar'],
+  },
+  17: {
+    title: 'Кошмар II · Этап 3',
+    effectiveStage: 3,
+    baseDifficulty: 2,
+    isBossWave: false,
+    eliteChance: 0.28,
+    guaranteedElites: 1,
+    enemies: [
+      'wild_boar',
+      'wild_boar',
+      'wild_boar',
+      'fire_demon',
+      'fire_demon',
+      'storm_harpy_shooter',
+      'storm_harpy_shooter',
+      'frost_charger',
+    ],
+  },
+  18: {
+    title: 'Кошмар II · БОСС 3',
+    effectiveStage: 3,
+    baseDifficulty: 2,
+    isBossWave: true,
+    eliteChance: 0.28,
+    guaranteedElites: 0,
+    enemies: ['boss_mage_3', 'boss_totem', 'boss_totem', 'fire_demon', 'water_monster'],
+  },
+  19: {
+    title: 'Кошмар II · Этап 4',
+    effectiveStage: 4,
+    baseDifficulty: 2,
+    isBossWave: false,
+    eliteChance: 0.3,
+    guaranteedElites: 1,
+    enemies: [
+      'fire_demon',
+      'fire_demon',
+      'water_monster',
+      'water_monster',
+      'stone_crusher',
+      'stone_crusher',
+      'cave_bear',
+      'cave_bear',
+    ],
+  },
+  20: {
+    title: 'Кошмар II · БОСС 4',
+    effectiveStage: 4,
+    baseDifficulty: 2,
+    isBossWave: true,
+    eliteChance: 0.3,
+    guaranteedElites: 0,
+    enemies: ['boss_elemental_4', 'boss_totem', 'boss_totem', 'stone_crusher', 'water_monster'],
+  },
+  21: {
+    title: 'Кошмар II · Этап 5',
+    effectiveStage: 5,
+    baseDifficulty: 2,
+    isBossWave: false,
+    eliteChance: 0.32,
+    guaranteedElites: 1,
+    enemies: [
+      'mud_monster',
+      'mud_monster',
+      'cave_bear',
+      'cave_bear',
+      'skeleton_archer',
+      'skeleton_archer',
+      'skeleton_hammer_shield',
+      'skeleton_hammer_shield',
+      'fire_demon',
+    ],
+  },
+  22: {
+    title: 'ФИНАЛ · Червь Кошмара',
+    effectiveStage: 5,
+    baseDifficulty: 2,
+    isBossWave: true,
+    eliteChance: 0.32,
+    guaranteedElites: 0,
+    enemies: ['boss_worm_5_p1', 'skeleton_hammer_shield'],
+  },
+};
+
+export function getArenaWaveSpec(waveNum: number): ArenaWaveSpec {
+  const w = Math.max(1, Math.floor(waveNum || 1));
+  if (w <= ARENA_TOTAL_PROGRESSION_WAVES) {
+    const tpl = ARENA_WAVE_TEMPLATES[w];
+    return {
+      wave: w,
+      title: tpl.title,
+      effectiveStage: tpl.effectiveStage,
+      baseDifficulty: tpl.baseDifficulty,
+      endlessCycle: 0,
+      isBossWave: tpl.isBossWave,
+      eliteChance: tpl.eliteChance,
+      guaranteedElites: tpl.guaranteedElites,
+      enemies: [...tpl.enemies],
+    };
+  }
+
+  const templateWave = 13 + ((w - 23) % 10);
+  const endlessCycle = Math.floor((w - 13) / 10);
+  const tpl = ARENA_WAVE_TEMPLATES[templateWave];
+  return {
+    wave: w,
+    title: `Кошмар+ · ${tpl.title}`,
+    effectiveStage: tpl.effectiveStage,
+    baseDifficulty: 2,
+    endlessCycle,
+    isBossWave: tpl.isBossWave,
+    eliteChance: tpl.eliteChance,
+    guaranteedElites: tpl.guaranteedElites,
+    enemies: [...tpl.enemies],
+  };
+}
+
+export function resolveArenaEffectiveDifficulty(
+  selectedDifficulty: DifficultyTier,
+  waveBaseDifficulty: 1 | 2
+): DifficultyTier {
+  if (selectedDifficulty === 0) {
+    return waveBaseDifficulty === 2 ? 1 : 0;
+  }
+  if (selectedDifficulty === 2) {
+    return 2;
+  }
+  return waveBaseDifficulty;
+}
+
+export function createArenaBossChestSpec(
+  wave: number,
+  stage: 1 | 2 | 3 | 4 | 5,
+  effectiveDiff: DifficultyTier,
+  x: number,
+  z: number
+): LabyrinthChestSpec {
+  const safeWave = Math.max(1, Math.floor(wave || 1));
+  const reagentRewards: Partial<Record<ReagentId, number>> =
+    stage === 1
+      ? {
+          ancient_wood: 2,
+          mandrake_root: 1,
+          gargoyle_heart: 1,
+        }
+      : stage === 2
+      ? {
+          ancient_wood: 2,
+          gargoyle_heart: 1,
+          harpy_feather: 1,
+          dark_core_shard: 1,
+        }
+      : stage === 3
+      ? {
+          boar_tusk: 2,
+          harpy_feather: 1,
+          dark_core_shard: 1,
+          ice_dragon_scale: 1,
+        }
+      : stage === 4
+      ? {
+          ice_dragon_scale: 1,
+          fire_essence: 1,
+          water_essence: 1,
+          earth_essence: 1,
+        }
+      : {
+          ice_dragon_scale: 2,
+          dark_core_shard: 2,
+          fire_essence: 1,
+          water_essence: 1,
+          earth_essence: 1,
+        };
+
+  const artifactPool: ArtifactId[] =
+    effectiveDiff === 2
+      ? ['robe_4', 'gloves_4', 'ring_4', 'boots_4', 'robe_5', 'gloves_5', 'ring_5', 'boots_5']
+      : stage === 1
+      ? ['robe_1', 'gloves_1', 'ring_1', 'boots_1']
+      : stage === 2
+      ? ['robe_2', 'gloves_2', 'ring_2', 'boots_2']
+      : stage === 3
+      ? ['robe_3', 'gloves_3', 'ring_3', 'boots_3', 'robe_4', 'gloves_4', 'ring_4', 'boots_4']
+      : [
+          'robe_3',
+          'gloves_3',
+          'ring_3',
+          'boots_3',
+          'robe_4',
+          'gloves_4',
+          'ring_4',
+          'boots_4',
+          'robe_5',
+          'gloves_5',
+          'ring_5',
+          'boots_5',
+        ];
+
+  return {
+    id: `arena_boss_chest_w${safeWave}_${Date.now()}`,
+    stage,
+    label: `Трофейный Сундук Арены (Волна ${safeWave})`,
+    x,
+    z,
+    reagentRewards,
+    artifactPool,
+  };
+}
+
+

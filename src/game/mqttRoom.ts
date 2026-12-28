@@ -7,6 +7,7 @@ import {
   type ArtifactSlot,
   type CharacterProfileData,
   type DifficultyTier,
+  type EliteAffixId,
   type EquipmentId,
   type LabyrinthMultiplayerMode,
   type LabyrinthStageId,
@@ -14,6 +15,11 @@ import {
   type SpellId,
   type TameableSpeciesId,
 } from './spells';
+import {
+  electAuthoritativeHostId,
+  sanitizeCoopWorldSnapshot,
+  type CoopWorldSnapshot,
+} from './coopSync';
 import type { RemotePlayerState, SharedWorldEventPayload } from './world3d';
 
 export const MQTT_BROKERS = [
@@ -93,6 +99,7 @@ export function getOrCreateSessionPlayerId(
 
 export interface PlayerWireState extends RemotePlayerState {
   isDead: boolean;
+  isHost?: boolean;
   joinedAtMs: number;
   lastSeenMs: number;
 }
@@ -148,6 +155,13 @@ export function recordWorldEventHistory(
         history.delete(key);
       }
     }
+  }
+  if (payload.kind === 'critter_respawn') {
+    history.delete(`critter_kill_${payload.targetId}`);
+    return;
+  }
+  if (payload.kind === 'critter_kill') {
+    history.delete(`critter_respawn_${payload.targetId}`);
   }
   history.set(`${payload.kind}_${payload.targetId}`, { eventId, payload });
 }
@@ -575,6 +589,36 @@ export interface MqttRoomConnectionOptions {
   staffId: string;
   labyrinthMode: LabyrinthMultiplayerMode;
   stage: LabyrinthStageId;
+  isRoomCreator?: boolean;
+  getAuthoritativeWorldSnapshot?: () => CoopWorldSnapshot | null;
+  onAuthoritativeWorldSnapshot?: (
+    snapshot: CoopWorldSnapshot,
+    senderId: string,
+    spawnAtCampfire: boolean
+  ) => void;
+  resolveAuthoritativeEnemyHit?: (payload: {
+    enemyId: string;
+    stage: number;
+    damage: number;
+    spellId: string;
+    stunSec: number;
+    freezeSec: number;
+    x: number;
+    z: number;
+    attackerId: string;
+  }) => {
+    hp: number;
+    maxHp: number;
+    baseMaxHp: number;
+    killed: boolean;
+    eliteAffix: EliteAffixId | null;
+    archetype: string;
+    x: number;
+    y: number;
+    z: number;
+    splitOccurred: boolean;
+  } | null;
+  onHostChanged?: (isHost: boolean, hostId: string | null) => void;
   onConnectedChange: (connected: boolean) => void;
   onConnectionError?: (message: string) => void;
   onPlayersSync: (players: RemotePlayerState[]) => void;
@@ -600,6 +644,9 @@ export interface MqttRoomConnectionOptions {
     stage: number;
     hp: number;
     maxHp: number;
+    baseMaxHp?: number;
+    eliteAffix?: EliteAffixId | null;
+    archetype?: string;
     damage: number;
     attackerId: string;
     spellId: string;
@@ -614,6 +661,9 @@ export interface MqttRoomConnectionOptions {
     senderId: string;
     enemies: Array<{
       id: string;
+      archetype?: string;
+      eliteAffix?: EliteAffixId | null;
+      baseMaxHp?: number;
       hp: number;
       maxHp: number;
       x: number;
@@ -621,6 +671,7 @@ export interface MqttRoomConnectionOptions {
       z: number;
       state: string;
       killed: boolean;
+      hasSplitWorm?: boolean;
     }>;
   }) => void;
   onWorldEvent: (ev: SharedWorldEventPayload) => void;
@@ -669,6 +720,10 @@ export interface LootPickupSyncPayload {
 export interface MqttRoomController {
   roomCode: string;
   brokerUrl: string;
+  isHost: () => boolean;
+  setAsHost: (isHost: boolean) => void;
+  broadcastWorldSnapshot: (spawnAtCampfire?: boolean) => void;
+  requestWorldSnapshot: () => void;
   sendMove: (pos: {
     x: number;
     y: number;
@@ -712,12 +767,17 @@ export interface MqttRoomController {
     stage: number;
     enemies: Array<{
       id: string;
+      archetype?: string;
+      eliteAffix?: EliteAffixId | null;
+      baseMaxHp?: number;
       hp: number;
       maxHp: number;
       x: number;
       y: number;
       z: number;
       state: string;
+      killed?: boolean;
+      hasSplitWorm?: boolean;
     }>;
   }) => void;
   sendWorldEvent: (payload: SharedWorldEventPayload) => void;
@@ -739,6 +799,9 @@ export interface MqttRoomController {
 interface EnemyWireState {
   id: string;
   stage: number;
+  archetype?: string;
+  eliteAffix?: EliteAffixId | null;
+  baseMaxHp?: number;
   hp: number;
   maxHp: number;
   x: number;
@@ -746,13 +809,14 @@ interface EnemyWireState {
   z: number;
   state: string;
   killed: boolean;
+  hasSplitWorm?: boolean;
 }
 
 type PlayerTopicPayload =
   | {
       type: 'state';
       join?: boolean;
-      player: RemotePlayerState & { isDead: boolean; joinedAtMs?: number };
+      player: RemotePlayerState & { isDead: boolean; isHost?: boolean; joinedAtMs?: number };
     }
   | {
       type: 'leave';
@@ -771,6 +835,22 @@ type RoomEventMessage =
       enemies: EnemyWireState[];
       worldEvents: Array<{ eventId: string; payload: SharedWorldEventPayload }>;
       droppedLoot?: LootDropSyncPayload[];
+      worldSnapshot?: CoopWorldSnapshot | null;
+      spawnAtCampfire?: boolean;
+    }
+  | {
+      type: 'world_snapshot';
+      eventId: string;
+      senderId: string;
+      targetId?: string;
+      stageEpoch: number;
+      snapshot: CoopWorldSnapshot;
+      spawnAtCampfire?: boolean;
+    }
+  | {
+      type: 'request_sync';
+      eventId: string;
+      requesterId: string;
     }
   | {
       type: 'spell_cast';
@@ -830,6 +910,9 @@ type RoomEventMessage =
       stageEpoch: number;
       hp: number;
       maxHp: number;
+      baseMaxHp?: number;
+      eliteAffix?: EliteAffixId | null;
+      archetype?: string;
       damage: number;
       attackerId: string;
       spellId: string;
@@ -960,6 +1043,7 @@ export function connectMqttRoom(opts: MqttRoomConnectionOptions): MqttRoomContro
     isDowned: false,
     wins: 0,
     isDead: false,
+    isHost: Boolean(opts.isRoomCreator),
     joinedAtMs: selfJoinedAtMs,
     lastSeenMs: selfJoinedAtMs,
   };
@@ -977,6 +1061,8 @@ export function connectMqttRoom(opts: MqttRoomConnectionOptions): MqttRoomContro
   let lastMoveSignature = '';
   let lastEnemySyncAt = 0;
   let lastHeartbeatPublishedAt = 0;
+  let lastNotifiedHostId: string | null = null;
+  let lastSyncedSnapshotEpoch = -1;
 
   const rememberId = (id: string): boolean => {
     if (!id) return false;
@@ -989,13 +1075,26 @@ export function connectMqttRoom(opts: MqttRoomConnectionOptions): MqttRoomContro
     return false;
   };
 
+  const getCurrentHostId = (): string | null => {
+    return electAuthoritativeHostId(playersMap.values());
+  };
+
   const isCoordinator = (): boolean => {
-    const winnerId = electCoordinatorId(playersMap.values());
+    const winnerId = getCurrentHostId();
     return winnerId === null || winnerId === selfId;
+  };
+
+  const notifyHostStateIfChanged = () => {
+    const hostId = getCurrentHostId();
+    if (hostId !== lastNotifiedHostId) {
+      lastNotifiedHostId = hostId;
+      opts.onHostChanged?.(hostId === null || hostId === selfId, hostId);
+    }
   };
 
   const emitPlayersSync = () => {
     if (disposed) return;
+    notifyHostStateIfChanged();
     const list = Array.from(playersMap.values());
     const nextDead = new Set<string>();
     for (const p of list) {
@@ -1010,7 +1109,7 @@ export function connectMqttRoom(opts: MqttRoomConnectionOptions): MqttRoomContro
     for (const d of nextDead) seenDeadIds.add(d);
 
     opts.onPlayersSync(
-      list.map(({ isDead: _d, joinedAtMs: _j, lastSeenMs: _l, ...remote }) => remote)
+      list.map(({ isDead: _d, isHost: _h, joinedAtMs: _j, lastSeenMs: _l, ...remote }) => remote)
     );
   };
 
@@ -1035,6 +1134,46 @@ export function connectMqttRoom(opts: MqttRoomConnectionOptions): MqttRoomContro
       player: wirePlayer,
     };
     publishJson(selfPlayerTopic, payload);
+  };
+
+  const sendInitStateToTarget = (targetId: string, spawnAtCampfire = true) => {
+    const liveSnapshot = opts.getAuthoritativeWorldSnapshot?.() ?? null;
+    if (liveSnapshot) {
+      currentLabyrinthMode = liveSnapshot.labyrinthMultiplayerMode;
+      currentLabyrinthStage = liveSnapshot.labyrinthStage;
+      enemiesMap.clear();
+      for (const e of liveSnapshot.enemies) {
+        enemiesMap.set(e.id, {
+          id: e.id,
+          stage: e.stage,
+          archetype: e.archetype,
+          eliteAffix: e.eliteAffix,
+          baseMaxHp: e.baseMaxHp,
+          hp: e.hp,
+          maxHp: e.maxHp,
+          x: e.x,
+          y: e.y,
+          z: e.z,
+          state: e.state,
+          killed: e.killed,
+          hasSplitWorm: e.hasSplitWorm,
+        });
+      }
+    }
+    publishJson(eventsTopic, {
+      type: 'init_state',
+      eventId: `init_${selfId}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      targetId,
+      senderId: selfId,
+      labyrinthMode: currentLabyrinthMode,
+      labyrinthStage: currentLabyrinthStage,
+      stageEpoch: currentStageEpoch,
+      enemies: Array.from(enemiesMap.values()),
+      worldEvents: Array.from(worldEventsHistory.values()),
+      droppedLoot: Array.from(activeDroppedLoot.values()),
+      worldSnapshot: liveSnapshot,
+      spawnAtCampfire,
+    } satisfies RoomEventMessage);
   };
 
   const resetEpochState = (nextEpoch: number) => {
@@ -1068,11 +1207,11 @@ export function connectMqttRoom(opts: MqttRoomConnectionOptions): MqttRoomContro
       const incomingId = msg.player.id || topicPlayerId;
       if (!incomingId || incomingId === selfId) return;
       const wasKnown = playersMap.has(incomingId);
-      const shouldSendInitAsCoordinator = !wasKnown || msg.join ? isCoordinator() : false;
       const existingPlayer = playersMap.get(incomingId);
       const nextPlayer: PlayerWireState = {
         ...msg.player,
         id: incomingId,
+        isHost: Boolean(msg.player.isHost),
         joinedAtMs:
           typeof msg.player.joinedAtMs === 'number' && Number.isFinite(msg.player.joinedAtMs)
             ? msg.player.joinedAtMs
@@ -1083,29 +1222,11 @@ export function connectMqttRoom(opts: MqttRoomConnectionOptions): MqttRoomContro
       emitPlayersSync();
 
       // When a new player joins, publish our own state immediately so they see us without waiting 500ms,
-      // and coordinator sends current world/enemy snapshot.
+      // and the authoritative Host ALWAYS sends the complete worldSnapshot (including fresh elites, campfires, critters!).
       if (!wasKnown || msg.join) {
         publishSelfState(false);
-        if (
-          shouldSendInitAsCoordinator &&
-          (enemiesMap.size > 0 ||
-            worldEventsHistory.size > 0 ||
-            activeDroppedLoot.size > 0 ||
-            currentLabyrinthStage > 1 ||
-            currentLabyrinthMode !== 'shared')
-        ) {
-          publishJson(eventsTopic, {
-            type: 'init_state',
-            eventId: `init_${selfId}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-            targetId: incomingId,
-            senderId: selfId,
-            labyrinthMode: currentLabyrinthMode,
-            labyrinthStage: currentLabyrinthStage,
-            stageEpoch: currentStageEpoch,
-            enemies: Array.from(enemiesMap.values()),
-            worldEvents: Array.from(worldEventsHistory.values()),
-            droppedLoot: Array.from(activeDroppedLoot.values()),
-          } satisfies RoomEventMessage);
+        if (isCoordinator()) {
+          sendInitStateToTarget(incomingId, true);
         }
       }
     }
@@ -1121,8 +1242,38 @@ export function connectMqttRoom(opts: MqttRoomConnectionOptions): MqttRoomContro
         if (msg.targetId !== selfId) return;
         currentLabyrinthMode = msg.labyrinthMode;
         currentLabyrinthStage = msg.labyrinthStage;
-        currentStageEpoch = msg.stageEpoch;
+        currentStageEpoch = Math.max(currentStageEpoch, msg.stageEpoch);
         opts.onModeChanged(msg.labyrinthMode);
+
+        const cleanSnapshot = msg.worldSnapshot ? sanitizeCoopWorldSnapshot(msg.worldSnapshot) : null;
+        if (cleanSnapshot && msg.labyrinthMode === 'shared' && opts.onAuthoritativeWorldSnapshot) {
+          lastSyncedSnapshotEpoch = currentStageEpoch;
+          enemiesMap.clear();
+          for (const e of cleanSnapshot.enemies) {
+            enemiesMap.set(e.id, {
+              id: e.id,
+              stage: e.stage,
+              archetype: e.archetype,
+              eliteAffix: e.eliteAffix,
+              baseMaxHp: e.baseMaxHp,
+              hp: e.hp,
+              maxHp: e.maxHp,
+              x: e.x,
+              y: e.y,
+              z: e.z,
+              state: e.state,
+              killed: e.killed,
+              hasSplitWorm: e.hasSplitWorm,
+            });
+          }
+          opts.onAuthoritativeWorldSnapshot(
+            cleanSnapshot,
+            msg.senderId,
+            Boolean(msg.spawnAtCampfire)
+          );
+          break;
+        }
+
         if (msg.enemies.length > 0 && msg.labyrinthMode === 'shared') {
           for (const e of msg.enemies) {
             enemiesMap.set(e.id, e);
@@ -1146,6 +1297,49 @@ export function connectMqttRoom(opts: MqttRoomConnectionOptions): MqttRoomContro
               opts.onLootDrop?.(drop);
             }
           }
+        }
+        break;
+      }
+
+      case 'world_snapshot': {
+        if (msg.senderId === selfId || rememberId(msg.eventId)) return;
+        if (msg.targetId && msg.targetId !== selfId) return;
+        const cleanSnapshot = sanitizeCoopWorldSnapshot(msg.snapshot);
+        if (!cleanSnapshot) return;
+        currentLabyrinthMode = cleanSnapshot.labyrinthMultiplayerMode;
+        currentLabyrinthStage = cleanSnapshot.labyrinthStage;
+        currentStageEpoch = Math.max(currentStageEpoch, msg.stageEpoch);
+        lastSyncedSnapshotEpoch = currentStageEpoch;
+        enemiesMap.clear();
+        for (const e of cleanSnapshot.enemies) {
+          enemiesMap.set(e.id, {
+            id: e.id,
+            stage: e.stage,
+            archetype: e.archetype,
+            eliteAffix: e.eliteAffix,
+            baseMaxHp: e.baseMaxHp,
+            hp: e.hp,
+            maxHp: e.maxHp,
+            x: e.x,
+            y: e.y,
+            z: e.z,
+            state: e.state,
+            killed: e.killed,
+            hasSplitWorm: e.hasSplitWorm,
+          });
+        }
+        opts.onAuthoritativeWorldSnapshot?.(
+          cleanSnapshot,
+          msg.senderId,
+          Boolean(msg.spawnAtCampfire)
+        );
+        break;
+      }
+
+      case 'request_sync': {
+        if (msg.requesterId === selfId || rememberId(msg.eventId)) return;
+        if (isCoordinator()) {
+          sendInitStateToTarget(msg.requesterId, false);
         }
         break;
       }
@@ -1209,27 +1403,68 @@ export function connectMqttRoom(opts: MqttRoomConnectionOptions): MqttRoomContro
 
       case 'enemy_hit': {
         if (currentLabyrinthMode !== 'shared') return;
-        if (msg.stageEpoch !== currentStageEpoch) return;
+        if (msg.stage !== currentLabyrinthStage && msg.stageEpoch !== currentStageEpoch) return;
         if (msg.attackerId === selfId) return;
 
-        // Coordinator resolves authoritative damage; if we are not coordinator we still wait for enemy_damaged
+        // Host resolves authoritative damage against Host's ACTUAL live enemy (exact elite HP / shield / split!)
         if (!isCoordinator()) return;
         if (rememberId(`resolve_${msg.hitId}`)) return;
 
-        const existing = enemiesMap.get(msg.enemyId);
-        if (existing && (existing.killed || existing.hp <= 0)) return;
-        const prevHp = existing ? existing.hp : msg.maxHp;
-        const nextHp = Math.max(0, prevHp - msg.damage);
-        const killed = nextHp <= 0;
+        const hostResult = opts.resolveAuthoritativeEnemyHit?.({
+          enemyId: msg.enemyId,
+          stage: msg.stage,
+          damage: msg.damage,
+          spellId: msg.spellId,
+          stunSec: msg.stunSec,
+          freezeSec: msg.freezeSec,
+          x: msg.x,
+          z: msg.z,
+          attackerId: msg.attackerId,
+        });
+
+        let nextHp: number;
+        let resolvedMaxHp: number;
+        let resolvedBaseMaxHp: number | undefined;
+        let resolvedEliteAffix: EliteAffixId | null | undefined;
+        let resolvedArchetype: string | undefined;
+        let killed: boolean;
+        let outX = msg.x;
+        let outY = msg.y;
+        let outZ = msg.z;
+
+        if (hostResult) {
+          nextHp = hostResult.hp;
+          resolvedMaxHp = hostResult.maxHp;
+          resolvedBaseMaxHp = hostResult.baseMaxHp;
+          resolvedEliteAffix = hostResult.eliteAffix;
+          resolvedArchetype = hostResult.archetype;
+          killed = hostResult.killed;
+          outX = hostResult.x;
+          outY = hostResult.y;
+          outZ = hostResult.z;
+        } else {
+          const existing = enemiesMap.get(msg.enemyId);
+          if (existing && (existing.killed || existing.hp <= 0)) return;
+          const prevHp = existing ? existing.hp : msg.maxHp;
+          resolvedMaxHp = existing ? existing.maxHp : msg.maxHp;
+          resolvedBaseMaxHp = existing?.baseMaxHp;
+          resolvedEliteAffix = existing?.eliteAffix;
+          resolvedArchetype = existing?.archetype;
+          nextHp = Math.max(0, prevHp - msg.damage);
+          killed = nextHp <= 0;
+        }
 
         enemiesMap.set(msg.enemyId, {
           id: msg.enemyId,
           stage: msg.stage,
+          archetype: resolvedArchetype,
+          eliteAffix: resolvedEliteAffix,
+          baseMaxHp: resolvedBaseMaxHp,
           hp: nextHp,
-          maxHp: msg.maxHp,
-          x: msg.x,
-          y: msg.y,
-          z: msg.z,
+          maxHp: resolvedMaxHp,
+          x: outX,
+          y: outY,
+          z: outZ,
           state: killed ? 'ko' : 'seek',
           killed,
         });
@@ -1241,29 +1476,41 @@ export function connectMqttRoom(opts: MqttRoomConnectionOptions): MqttRoomContro
           stage: msg.stage,
           stageEpoch: currentStageEpoch,
           hp: nextHp,
-          maxHp: msg.maxHp,
+          maxHp: resolvedMaxHp,
+          baseMaxHp: resolvedBaseMaxHp,
+          eliteAffix: resolvedEliteAffix,
+          archetype: resolvedArchetype,
           damage: msg.damage,
           attackerId: msg.attackerId,
           spellId: msg.spellId,
           stunSec: msg.stunSec,
           freezeSec: msg.freezeSec,
           killed,
-          x: msg.x,
-          z: msg.z,
+          x: outX,
+          z: outZ,
         };
-        opts.onEnemyDamaged(damagedMsg);
+        if (!hostResult) {
+          opts.onEnemyDamaged(damagedMsg);
+        }
         publishJson(eventsTopic, damagedMsg);
         break;
       }
 
       case 'enemy_damaged': {
         if (currentLabyrinthMode !== 'shared') return;
-        if (msg.stageEpoch !== currentStageEpoch) return;
+        if (msg.stageEpoch > currentStageEpoch) {
+          currentStageEpoch = msg.stageEpoch;
+        } else if (msg.stage !== currentLabyrinthStage && msg.stageEpoch < currentStageEpoch) {
+          return;
+        }
         if (rememberId(msg.hitId)) return;
 
         enemiesMap.set(msg.enemyId, {
           id: msg.enemyId,
           stage: msg.stage,
+          archetype: msg.archetype,
+          eliteAffix: msg.eliteAffix,
+          baseMaxHp: msg.baseMaxHp,
           hp: msg.hp,
           maxHp: msg.maxHp,
           x: msg.x,
@@ -1272,7 +1519,8 @@ export function connectMqttRoom(opts: MqttRoomConnectionOptions): MqttRoomContro
           state: msg.killed ? 'ko' : 'seek',
           killed: msg.killed,
         });
-        if (msg.attackerId !== selfId) {
+        // Even the attacker reconciles authoritative HP/elite state from Host!
+        if (!isCoordinator() || msg.attackerId !== selfId) {
           opts.onEnemyDamaged(msg);
         }
         break;
@@ -1280,8 +1528,12 @@ export function connectMqttRoom(opts: MqttRoomConnectionOptions): MqttRoomContro
 
       case 'enemy_sync': {
         if (currentLabyrinthMode !== 'shared') return;
-        if (msg.stageEpoch !== currentStageEpoch) return;
         if (msg.senderId === selfId) return;
+        if (msg.stageEpoch > currentStageEpoch) {
+          currentStageEpoch = msg.stageEpoch;
+        } else if (msg.stage !== currentLabyrinthStage && msg.stageEpoch < currentStageEpoch) {
+          return;
+        }
         for (const e of msg.enemies) {
           enemiesMap.set(e.id, e);
         }
@@ -1290,13 +1542,26 @@ export function connectMqttRoom(opts: MqttRoomConnectionOptions): MqttRoomContro
           senderId: msg.senderId,
           enemies: msg.enemies,
         });
+        // If we haven't received a full world snapshot from Host for this epoch yet, request one!
+        if (!isCoordinator() && lastSyncedSnapshotEpoch < currentStageEpoch) {
+          lastSyncedSnapshotEpoch = currentStageEpoch;
+          publishJson(eventsTopic, {
+            type: 'request_sync',
+            eventId: `req_${selfId}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+            requesterId: selfId,
+          } satisfies RoomEventMessage);
+        }
         break;
       }
 
       case 'world_event': {
         if (currentLabyrinthMode !== 'shared') return;
-        if (msg.stageEpoch !== currentStageEpoch) return;
         if (msg.senderId === selfId) return;
+        if (msg.stageEpoch > currentStageEpoch) {
+          currentStageEpoch = msg.stageEpoch;
+        } else if (msg.payload.stage !== currentLabyrinthStage && msg.stageEpoch < currentStageEpoch) {
+          return;
+        }
         if (msg.payload.kind !== 'prop_sync' && rememberId(msg.eventId)) return;
 
         recordWorldEventHistory(worldEventsHistory, msg.eventId, msg.payload);
@@ -1585,6 +1850,63 @@ export function connectMqttRoom(opts: MqttRoomConnectionOptions): MqttRoomContro
       return currentBrokerUrl;
     },
 
+    isHost: () => isCoordinator(),
+
+    setAsHost: (nextIsHost: boolean) => {
+      if (disposed) return;
+      selfPlayer.isHost = nextIsHost;
+      playersMap.set(selfId, selfPlayer);
+      notifyHostStateIfChanged();
+      publishSelfState(false);
+    },
+
+    broadcastWorldSnapshot: (spawnAtCampfire = false) => {
+      if (disposed || currentLabyrinthMode !== 'shared') return;
+      if (!isCoordinator()) return;
+      const snap = opts.getAuthoritativeWorldSnapshot?.();
+      if (!snap) return;
+      currentLabyrinthStage = snap.labyrinthStage;
+      enemiesMap.clear();
+      for (const e of snap.enemies) {
+        enemiesMap.set(e.id, {
+          id: e.id,
+          stage: e.stage,
+          archetype: e.archetype,
+          eliteAffix: e.eliteAffix,
+          baseMaxHp: e.baseMaxHp,
+          hp: e.hp,
+          maxHp: e.maxHp,
+          x: e.x,
+          y: e.y,
+          z: e.z,
+          state: e.state,
+          killed: e.killed,
+          hasSplitWorm: e.hasSplitWorm,
+        });
+      }
+      const eventId = `wsnap_${selfId}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      rememberId(eventId);
+      publishJson(eventsTopic, {
+        type: 'world_snapshot',
+        eventId,
+        senderId: selfId,
+        stageEpoch: currentStageEpoch,
+        snapshot: snap,
+        spawnAtCampfire,
+      } satisfies RoomEventMessage);
+    },
+
+    requestWorldSnapshot: () => {
+      if (disposed || isCoordinator()) return;
+      const eventId = `req_${selfId}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      rememberId(eventId);
+      publishJson(eventsTopic, {
+        type: 'request_sync',
+        eventId,
+        requesterId: selfId,
+      } satisfies RoomEventMessage);
+    },
+
     sendMove: (pos) => {
       if (disposed) return;
       const nextDowned = Boolean(pos.isDowned);
@@ -1690,16 +2012,51 @@ export function connectMqttRoom(opts: MqttRoomConnectionOptions): MqttRoomContro
       if (isCoordinator()) {
         if (rememberId(hitId)) return;
         const existing = enemiesMap.get(payload.enemyId);
-        if (existing && (existing.killed || existing.hp <= 0)) return;
-        const prevHp = existing ? existing.hp : payload.maxHp;
-        const nextHp = Math.max(0, prevHp - payload.damage);
-        const killed = nextHp <= 0;
+        // Host already applied damage locally in damageEnemy(); read authoritative post-hit state from snapshot/existing if available
+        const liveSnap = opts.getAuthoritativeWorldSnapshot?.();
+        const liveEnemy = liveSnap?.enemies.find((e) => e.id === payload.enemyId);
+        const liveKilled = liveSnap?.killedEnemyIds.includes(payload.enemyId) ?? false;
+
+        let nextHp: number;
+        let maxHp: number;
+        let baseMaxHp: number | undefined;
+        let eliteAffix: EliteAffixId | null | undefined;
+        let archetype: string | undefined;
+        let killed: boolean;
+
+        if (liveEnemy) {
+          nextHp = liveEnemy.hp;
+          maxHp = liveEnemy.maxHp;
+          baseMaxHp = liveEnemy.baseMaxHp;
+          eliteAffix = liveEnemy.eliteAffix;
+          archetype = liveEnemy.archetype;
+          killed = liveEnemy.killed || liveKilled;
+        } else if (liveKilled) {
+          nextHp = 0;
+          maxHp = existing?.maxHp ?? payload.maxHp;
+          baseMaxHp = existing?.baseMaxHp;
+          eliteAffix = existing?.eliteAffix;
+          archetype = existing?.archetype;
+          killed = true;
+        } else {
+          if (existing && (existing.killed || existing.hp <= 0)) return;
+          const prevHp = existing ? existing.hp : payload.maxHp;
+          maxHp = existing ? existing.maxHp : payload.maxHp;
+          baseMaxHp = existing?.baseMaxHp;
+          eliteAffix = existing?.eliteAffix;
+          archetype = existing?.archetype;
+          nextHp = Math.max(0, prevHp - payload.damage);
+          killed = nextHp <= 0;
+        }
 
         enemiesMap.set(payload.enemyId, {
           id: payload.enemyId,
           stage: payload.stage,
+          archetype,
+          eliteAffix,
+          baseMaxHp,
           hp: nextHp,
-          maxHp: payload.maxHp,
+          maxHp,
           x: payload.x,
           y: payload.y,
           z: payload.z,
@@ -1714,7 +2071,10 @@ export function connectMqttRoom(opts: MqttRoomConnectionOptions): MqttRoomContro
           stage: payload.stage,
           stageEpoch: currentStageEpoch,
           hp: nextHp,
-          maxHp: payload.maxHp,
+          maxHp,
+          baseMaxHp,
+          eliteAffix,
+          archetype,
           damage: payload.damage,
           attackerId: selfId,
           spellId: payload.spellId,
@@ -1747,21 +2107,26 @@ export function connectMqttRoom(opts: MqttRoomConnectionOptions): MqttRoomContro
     sendEnemySync: (payload) => {
       if (disposed || currentLabyrinthMode !== 'shared') return;
       const now = performance.now();
-      if (now - lastEnemySyncAt < 350) return;
+      if (now - lastEnemySyncAt < 320) return;
       if (!isCoordinator() && playersMap.size > 1) return;
 
       lastEnemySyncAt = now;
-      const prioritized = selectPrioritizedEnemiesForSync(payload.enemies, 40);
+      // Keep up to 80 enemies (entire stage manifest + elites + splits!) prioritized by damaged/elite first
+      const prioritized = selectPrioritizedEnemiesForSync(payload.enemies, 80);
       const normalized: EnemyWireState[] = prioritized.map((e) => ({
         id: e.id,
         stage: payload.stage,
+        archetype: e.archetype,
+        eliteAffix: e.eliteAffix,
+        baseMaxHp: e.baseMaxHp,
         hp: Math.max(0, Math.round(e.hp)),
         maxHp: Math.max(1, Math.round(e.maxHp)),
         x: Number(e.x.toFixed(1)),
         y: Number(e.y.toFixed(1)),
         z: Number(e.z.toFixed(1)),
         state: e.state,
-        killed: e.hp <= 0,
+        killed: Boolean(e.killed) || e.hp <= 0,
+        hasSplitWorm: e.hasSplitWorm,
       }));
       for (const e of normalized) {
         enemiesMap.set(e.id, e);
